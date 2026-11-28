@@ -32,7 +32,7 @@ window.__ModuleLoader__.load({
     const DICTS = {
       zh: {
         title: '全局查找',
-        placeholder: '输入要查找的文字，回车跳转…',
+        placeholder: '输入要查找的文字，回车查找…',
         empty: '输入文字后按 Enter 或点「查找」开始。',
         ready: '按 Enter 或点「查找」开始查找。',
         searching: '正在本地查找…',
@@ -137,7 +137,7 @@ window.__ModuleLoader__.load({
         jumpFailed: 'Could not locate the original message. Search again and retry.',
         jumpDismiss: 'Dismiss',
         title: 'Find in conversations',
-        placeholder: 'Type text to find, Enter to jump…',
+        placeholder: 'Type text to find, Enter to search…',
         empty: 'Type text, then press Enter or click Find.',
         ready: 'Press Enter or click Find to search.',
         searching: 'Searching locally…',
@@ -340,6 +340,10 @@ window.__ModuleLoader__.load({
       '.dsh-find-files-branch.dsh-find-card-head{border-bottom:0.5px solid var(--dsw-alias-border-l1);}',
       '.dsh-find-files-branch:focus-visible,.dsh-find-file-name:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:-2px;}',
       '.dsh-find-file-list{margin:0;padding:4px 12px 6px 32px;list-style:none;}',
+      '.dsh-find-file-list[data-windowed]{position:relative;box-sizing:border-box;overflow-anchor:none;}',
+      '.dsh-find-file-list[data-windowed]>li{position:absolute;left:32px;right:12px;}',
+      '.dsh-find-file-list[data-windowed] .dsh-find-file-line{height:30px;box-sizing:border-box;}',
+      '.dsh-find-file-list[data-windowed] .dsh-find-files-message{height:22px;box-sizing:border-box;line-height:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
       '.dsh-find-file-line{display:flex;align-items:center;gap:8px;padding:2px 0;}',
       '.dsh-find-file-line .dsh-find-speaker{flex:none;margin:0;}',
       '.dsh-find-file-name{appearance:none;min-width:0;max-width:100%;border:0;border-radius:5px;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:12.5px;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:4px 6px;}',
@@ -416,6 +420,8 @@ window.__ModuleLoader__.load({
       notice: '',
       jumpNotice: '',
       theme: 'auto',
+      themeStatus: 'idle',
+      themeError: '',
     };
     const listeners = new Set();
     let ctxRef = null;
@@ -572,6 +578,54 @@ window.__ModuleLoader__.load({
       });
     }
 
+    let themeRevision = 0;
+    let confirmedTheme = 'auto';
+    let themeWriteConfirmed = false;
+    let pendingTheme = null;
+    let savingTheme = false;
+
+    function chooseTheme(value) {
+      value = normalizeTheme(value);
+      if (value === store.theme && !['error', 'local'].includes(store.themeStatus)) return;
+      pendingTheme = { value, revision: ++themeRevision };
+      setStore({ theme: value, themeStatus: 'saving', themeError: '' });
+      writeLocalTheme(value);
+      void saveTheme();
+    }
+
+    async function saveTheme() {
+      if (savingTheme) return;
+      savingTheme = true;
+      try {
+        while (pendingTheme !== null) {
+          const request = pendingTheme;
+          pendingTheme = null;
+          try {
+            const result = await postTheme(request.value);
+            const data = result.data;
+            if (!result.ok || !data || data.ok !== true) {
+              throw new Error(String(data?.reason || data?.error || 'request failed'));
+            }
+            confirmedTheme = normalizeTheme(data.theme);
+            themeWriteConfirmed = true;
+            if (request.revision === themeRevision) {
+              writeLocalTheme(confirmedTheme);
+              setStore({ theme: confirmedTheme, themeStatus: 'saved', themeError: '' });
+            }
+          } catch (err) {
+            if (request.revision !== themeRevision) continue;
+            const message = String(err?.message || err);
+            if (message === 'unsupported') {
+              setStore({ themeStatus: 'local', themeError: '' });
+            } else {
+              writeLocalTheme(confirmedTheme);
+              setStore({ theme: confirmedTheme, themeStatus: 'error', themeError: message });
+            }
+          }
+        }
+      } finally { savingTheme = false; }
+    }
+
     // Only these preferences are persisted; search results and transient UI stay in memory.
     const FILTER_STORAGE_KEY = 'dsh-find.filters.v1';
     const FILTER_SPEAKERS = { text: ['user', 'assistant', 'tool', 'system'], media: ['user', 'assistant'], files: ['user', 'assistant'] };
@@ -694,7 +748,7 @@ window.__ModuleLoader__.load({
       if (!localSettingsLoaded) {
         localSettingsLoaded = true;
         restoreLocalFilters();
-        if (local !== '') setStore({ theme: local });
+        if (local !== '') { confirmedTheme = local; setStore({ theme: local }); }
       }
       settingsLoad = fetch(ROUTE + '/settings', { headers: { accept: 'application/json' } })
         .then((response) => {
@@ -704,21 +758,22 @@ window.__ModuleLoader__.load({
         .then((data) => {
           restoreHostFilters(data);
           if (data === null || typeof data !== 'object' || typeof data.theme !== 'string') return;
+          // Initial reads can supply a rollback value until a write succeeds.
+          // They must not replace a pending choice or a newer confirmed write.
+          if (themeWriteConfirmed) return;
           if (data.saved === true) {
             const theme = normalizeTheme(data.theme);
-            setStore({ theme });
-            writeLocalTheme(theme);
+            confirmedTheme = theme;
+            if (themeRevision === 0 || store.themeStatus === 'error') {
+              setStore({ theme });
+              writeLocalTheme(theme);
+            }
             return;
           }
           /* Nothing stored on the Host yet: push the local mirror up once. */
-          if (local === '') return;
-          postTheme(local)
-            .then((result) => {
-              if (result.ok && result.data && result.data.ok === true) writeLocalTheme(local);
-            })
-            .catch(() => {
-              /* the Host may still be read-only; the mirror keeps working */
-            });
+          if (themeRevision !== 0 || local === '') return;
+          pendingTheme = { value: local, revision: ++themeRevision };
+          void saveTheme();
         })
         .catch(() => {
           settingsLoad = null; // Retry on the next open; retain all current selections.
@@ -1441,6 +1496,12 @@ window.__ModuleLoader__.load({
       };
     }
 
+    function dismissPaletteLayer() {
+      if (store.menu !== null) closeMediaMenu();
+      else if (store.preview !== null) setStore({ preview: null });
+      else closePalette();
+    }
+
     function closePalette() {
       cancelSearch();
       setStore({ open: false, notice: '', preview: null, menu: null });
@@ -1485,7 +1546,10 @@ window.__ModuleLoader__.load({
       const cards = [];
       const cardIndex = new Map();
       for (const hit of hits) {
-        const workspaceKey = String(hit.workspaceTitle || '');
+        const path = String(hit.workspacePath || hit.cwd || '').replace(/\\/g, '/').replace(/\/+$/, '');
+        const workspaceKey = hit.workspaceId ? 'id:' + hit.workspaceId
+          : path ? 'path:' + (/^[a-z]:/i.test(path) ? path.toLowerCase() : path)
+            : 'title:' + String(hit.workspaceTitle || '');
         let card = cardIndex.get(workspaceKey);
         if (card === undefined) {
           card = {
@@ -1550,17 +1614,183 @@ window.__ModuleLoader__.load({
       { channel: 'conversation', labelKey: 'conversationTitle' },
     ];
 
+    // The immutable items array is the cache boundary, not the global files snapshot.
+    // All eight speaker/media combinations can be reused after toggling back.
+    const filteredFiles = new WeakMap();
+    const NO_FILES = [];
+    function shownFileItems(entry, files) {
+      if (entry?.status !== 'ready') return NO_FILES;
+      let views = filteredFiles.get(entry.items);
+      if (!views) filteredFiles.set(entry.items, views = new Map());
+      const key = Number(!!files.speakers.user) + Number(!!files.speakers.assistant) * 2 + Number(!!files.hideMedia) * 4;
+      if (!views.has(key)) views.set(key, entry.items.filter((item) =>
+        files.speakers[item.speaker] && (!files.hideMedia || item.kind === 'file')));
+      return views.get(key);
+    }
+
+    // Match the scoped CSS: 30px file line, with 22px for an inline status.
+    const FILE_LIST = { row: 30, status: 22, top: 4, bottom: 6 };
+    const fileWindows = new WeakMap();
+    function fileOffsetIndex(offsets, y) {
+      let low = 0, high = offsets.length - 1;
+      while (low < high) {
+        const mid = (low + high + 1) >>> 1;
+        if (offsets[mid] <= y) low = mid;
+        else high = mid - 1;
+      }
+      return low;
+    }
+
+    function watchFileList(list, layout, publish) {
+      const root = list.closest('.dsh-find-media-body');
+      if (!root) { publish({ first: 0, last: layout.offsets.length - 1 }); return () => {}; }
+      let watcher = fileWindows.get(root);
+      if (!watcher) {
+        const lists = new Map();
+        let frame = null;
+        function update() {
+          frame = null;
+          const top = root.getBoundingClientRect().top + root.clientTop;
+          const height = root.clientHeight;
+          const updates = [];
+          for (const [node, entry] of lists) {
+            const y = top - node.getBoundingClientRect().top - FILE_LIST.top;
+            const offsets = entry.layout.offsets, count = offsets.length - 1;
+            const first = fileOffsetIndex(offsets, Math.max(0, y - height));
+            const last = y + height * 2 < 0 ? 0 : Math.min(count, fileOffsetIndex(offsets, y + height * 2) + 1);
+            const next = { first: Math.min(first, last), last };
+            if (!entry.previous || next.first !== entry.previous.first || next.last !== entry.previous.last) {
+              entry.previous = next;
+              updates.push([entry, next]);
+            }
+          }
+          for (const [entry, next] of updates) entry.publish(next);
+        }
+        function schedule() {
+          if (frame === null) frame = window.requestAnimationFrame(update);
+        }
+        const resize = new window.ResizeObserver(schedule);
+        resize.observe(root);
+        root.addEventListener('scroll', schedule, { passive: true });
+        watcher = { lists, resize, schedule, stop() {
+          if (frame !== null) window.cancelAnimationFrame(frame);
+          resize.disconnect();
+          root.removeEventListener('scroll', schedule);
+          fileWindows.delete(root);
+        } };
+        fileWindows.set(root, watcher);
+      }
+      watcher.lists.set(list, { layout, publish, previous: null });
+      watcher.resize.observe(list);
+      watcher.schedule();
+      return () => {
+        watcher.resize.unobserve(list);
+        watcher.lists.delete(list);
+        if (!watcher.lists.size) watcher.stop();
+        else watcher.schedule();
+      };
+    }
+
+    function FileList({ items, reveals, renderItem }) {
+      const supported = typeof window.ResizeObserver === 'function' && typeof window.requestAnimationFrame === 'function';
+      const [range, setRange] = React.useState(null);
+      const [focused, setFocused] = React.useState(null);
+      const pendingFocus = React.useRef(null);
+      const listNode = React.useRef(null);
+      const layout = React.useMemo(() => {
+        const offsets = [0], index = new Map();
+        for (const item of items) {
+          index.set(item.id, offsets.length - 1);
+          offsets.push(offsets[offsets.length - 1] + FILE_LIST.row +
+            (item.canReveal !== true || reveals.has(item.id) ? FILE_LIST.status : 0));
+        }
+        return { offsets, index };
+      }, [items, reveals]);
+      const ref = React.useMemo(() => {
+        let stop;
+        return (node) => {
+          stop?.();
+          listNode.current = node;
+          stop = node === null ? undefined : watchFileList(node, layout, setRange);
+        };
+      }, [layout]);
+      const indices = [];
+      const first = supported ? Math.min(items.length, range?.first || 0) : 0;
+      const last = supported ? Math.min(items.length, range?.last || 0) : items.length;
+      for (let index = first; index < last; index++) indices.push(index);
+      // Keep the focused button mounted even when a wheel scroll moves it off-screen.
+      const active = layout.index.get(focused);
+      if (supported && active !== undefined && !indices.includes(active)) {
+        indices.push(active);
+        indices.sort((a, b) => a - b);
+      }
+      function focusIndex(index) {
+        if (index < 0 || index >= items.length) return;
+        const id = items[index].id;
+        pendingFocus.current = id;
+        setFocused(id);
+        const list = listNode.current, root = list?.closest('.dsh-find-media-body');
+        if (root) {
+          const top = list.getBoundingClientRect().top + FILE_LIST.top + layout.offsets[index] -
+            root.getBoundingClientRect().top - root.clientTop;
+          if (top < 0) root.scrollTop += top;
+          else if (top + FILE_LIST.row > root.clientHeight) root.scrollTop += top + FILE_LIST.row - root.clientHeight;
+        }
+        const button = list?.querySelector('[data-file-index="' + index + '"] button');
+        if (button) { pendingFocus.current = null; button.focus({ preventScroll: true }); }
+      }
+      const onKeyDown = (event) => {
+        if (event.altKey || event.ctrlKey || event.metaKey) return;
+        const row = event.target.closest('[data-file-index]');
+        if (!row) return;
+        const index = Number(row.getAttribute('data-file-index'));
+        const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 :
+          event.key === 'ArrowDown' || (event.key === 'Tab' && !event.shiftKey) ? index + 1 :
+          event.key === 'ArrowUp' || (event.key === 'Tab' && event.shiftKey) ? index - 1 : null;
+        if (next === null) return;
+        // All file buttons are reached through this list's keyboard entry point.
+        // Move back to that point before native Shift+Tab exits the list.
+        if (next < 0 && event.key === 'Tab') { listNode.current?.focus(); return; }
+        if (next < 0 || next >= items.length) return;
+        event.preventDefault();
+        focusIndex(next);
+      };
+      return h('ul', {
+        className: 'dsh-find-file-list', ref: supported ? ref : undefined,
+        'data-windowed': supported ? '' : undefined,
+        style: supported ? { height: FILE_LIST.top + layout.offsets[items.length] + FILE_LIST.bottom } : undefined,
+        tabIndex: supported ? 0 : undefined,
+        onFocus: supported ? (event) => {
+          const list = event.currentTarget;
+          if (event.target !== list || list.contains(event.relatedTarget)) return;
+          const fromAfter = event.relatedTarget && (list.compareDocumentPosition(event.relatedTarget) & 4);
+          focusIndex(fromAfter ? items.length - 1 : 0);
+        } : undefined,
+        onKeyDown: supported ? onKeyDown : undefined,
+        onBlur: supported ? (event) => {
+          if (!event.currentTarget.contains(event.relatedTarget)) { pendingFocus.current = null; setFocused(null); }
+        } : undefined,
+      }, indices.map((index) => renderItem(items[index], {
+        'data-file-index': index, 'aria-posinset': index + 1, 'aria-setsize': items.length,
+        style: supported ? { top: FILE_LIST.top + layout.offsets[index] } : undefined,
+      }, {
+        tabIndex: supported ? -1 : undefined,
+        onFocus: supported ? () => setFocused(items[index].id) : undefined,
+        ref: supported ? (node) => {
+          if (node && pendingFocus.current === items[index].id) {
+            pendingFocus.current = null;
+            node.focus({ preventScroll: true });
+          }
+        } : undefined,
+      })));
+    }
+
     function FilesPanel({ files, t }) {
       const workspaces = filesWorkspaces(files).map((workspace) => ({
         workspace,
         sessions: visibleFileSessions(files, workspace),
       }));
-      const shownItems = (sessionId) => {
-        const entry = files.sessions.get(sessionId);
-        return entry?.status === 'ready'
-          ? entry.items.filter((item) => files.speakers[item.speaker] && (!files.hideMedia || item.kind === 'file'))
-          : [];
-      };
+      const shownItems = (sessionId) => shownFileItems(files.sessions.get(sessionId), files);
       const counts = workspaces.map(({ sessions }) => ({
         sessions: sessions.length,
         files: sessions.reduce((sum, session) => sum + shownItems(session.sessionId).length, 0),
@@ -1599,15 +1829,15 @@ window.__ModuleLoader__.load({
         button('mediaRefresh', rescanFiles, files.loading, t('filesRefreshHint')),
       );
 
-      const renderItem = (sessionId, item) => {
+      const renderItem = (sessionId, item, rowProps, buttonProps) => {
         const available = item.canReveal === true;
         const reveal = available ? files.reveals.get(item.id) : 'filesUnavailable';
         const busy = reveal === 'filesRevealing';
         return h(
-          'li', { key: item.id },
+          'li', { key: item.id, ...rowProps },
           h('div', { className: 'dsh-find-file-line' },
             h('button', {
-              type: 'button', className: 'dsh-find-file-name',
+              ...buttonProps, type: 'button', className: 'dsh-find-file-name',
               title: item.name + ' — ' + t(available ? 'filesReveal' : 'filesUnavailable'),
               'aria-disabled': !available || busy, 'aria-busy': busy || undefined,
               onClick: available && !busy ? () => void revealFile(sessionId, item) : undefined,
@@ -1644,7 +1874,8 @@ window.__ModuleLoader__.load({
               button('filesRetry', () => { if (filesScan !== null) void loadFileSession(filesScan, id); })) : null,
             entry?.status !== 'ready' ? null : items.length === 0
               ? message(entry.items.length > 0 ? 'filesFiltered' : 'filesEmpty')
-              : h('ul', { className: 'dsh-find-file-list' }, items.map((item) => renderItem(id, item))),
+              : h(FileList, { items, reveals: files.reveals,
+                renderItem: (item, rowProps, buttonProps) => renderItem(id, item, rowProps, buttonProps) }),
             entry?.truncated ? message('filesTruncated') : null,
           ),
         );
@@ -1657,7 +1888,10 @@ window.__ModuleLoader__.load({
         message('filesTreeFailed', true, button('filesRetry', rescanFiles)),
       ) : workspaces.length === 0 ? h('div', { className: 'dsh-find-body' },
         h('div', { className: 'dsh-find-hint' }, t('filesTreeEmpty')),
-      ) : h('div', { className: 'dsh-find-media-body' }, workspaces.map(({ workspace, sessions }, index) => {
+      ) : h('div', { className: 'dsh-find-media-body',
+        // Branch changes can move an unchanged list without resizing it.
+        ref: (node) => { if (node) fileWindows.get(node)?.schedule(); },
+      }, workspaces.map(({ workspace, sessions }, index) => {
         const key = workspaceKey(workspace);
         const open = files.workspacesOpen.has(key);
         const count = counts[index];
@@ -2641,15 +2875,7 @@ window.__ModuleLoader__.load({
         if (event.key === 'Escape') {
           event.preventDefault();
           event.stopPropagation();
-          if (store.menu !== null) {
-            closeMediaMenu();
-            return;
-          }
-          if (store.preview !== null) {
-            setStore({ preview: null });
-            return;
-          }
-          closePalette();
+          dismissPaletteLayer();
           return;
         }
         if (event.key === 'Enter' && tab === 'text') {
@@ -3116,43 +3342,14 @@ window.__ModuleLoader__.load({
       const state = useStore();
       const t = React.useMemo(makeT, []);
       const theme = normalizeTheme(state.theme);
-      const [status, setStatus] = React.useState('idle');
-      const [error, setError] = React.useState('');
+      const status = state.themeStatus;
+      const error = state.themeError;
 
       React.useEffect(() => {
         void loadSettings();
       }, []);
 
-      const choose = (value) => {
-        if (value === theme && status !== 'error' && status !== 'local') return;
-        const previous = theme;
-        setStore({ theme: value });
-        writeLocalTheme(value);
-        setStatus('saving');
-        setError('');
-        postTheme(value)
-          .then((result) => {
-            const data = result.data;
-            if (!result.ok || data === null || typeof data !== 'object' || data.ok !== true) {
-              const reason = (data && (data.reason || data.error)) || 'request failed';
-              throw new Error(String(reason));
-            }
-            setStore({ theme: normalizeTheme(data.theme) });
-            setStatus('saved');
-          })
-          .catch((err) => {
-            const message = String((err && err.message) || err);
-            /* The local mirror already holds the choice; this Host build just
-               predates the settings route and will pick it up when reloaded. */
-            if (message === 'unsupported') {
-              setStatus('local');
-              return;
-            }
-            setStore({ theme: previous });
-            setStatus('error');
-            setError(message);
-          });
-      };
+      const choose = chooseTheme;
 
       const cards = THEME_OPTIONS.map((option) =>
         h(
@@ -3253,7 +3450,7 @@ window.__ModuleLoader__.load({
             if (store.open && event.key === 'Escape') {
               event.preventDefault();
               event.stopPropagation();
-              closePalette();
+              dismissPaletteLayer();
             }
           };
           document.addEventListener('keydown', onKeyDown, true);

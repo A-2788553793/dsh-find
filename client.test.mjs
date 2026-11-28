@@ -114,6 +114,13 @@ function mount({ IntersectionObserver, viewport = {}, storage, settings = false 
       hook = 1000 + index * 10;
       return type(props);
     },
+    renderFileList(type, props, index = 0) {
+      hook = 3000 + index * 20;
+      return type(props);
+    },
+    unmountFileList(index = 0) {
+      hooks.splice(3000 + index * 20, 20, ...Array(20));
+    },
     filePanel: () => {
       const panel = find((node) => node.type.name === 'FilesPanel');
       return panel.type(panel.props);
@@ -998,4 +1005,428 @@ test('saved unchecked filters override defaults in local storage and Host settin
     const label = nodes(ui.filePanel()).find(node => node.type === 'label' && nodes(node).some(child => child.children?.includes('Hide Images/Videos')));
     assert.equal(nodes(label).find(node => node.type === 'input').props.checked, false);
   }
+});
+
+function themeCards(ui) {
+  return nodes(ui.settingsPanel()).filter(node => node.props.className === 'df-theme-card');
+}
+const themeChoice = ui => themeCards(ui).find(node => node.props['data-active'] === 'true').props.key;
+const clickTheme = (ui, value) => themeCards(ui).find(node => node.props.key === value).props.onClick();
+
+test('theme writes serialize and coalesce clicks without replaying old success', async () => {
+  const storage = memoryStorage();
+  const ui = mount({ settings: true, storage });
+  await respond(ui.take('/settings'), { ok: true, saved: true, theme: 'auto' });
+  clickTheme(ui, 'dark');
+  const first = ui.take('/settings');
+  clickTheme(ui, 'auto');
+  clickTheme(ui, 'light');
+  assert.equal(ui.requests.length, 0);
+  assert.equal(themeChoice(ui), 'light');
+  await respond(first, { ok: true, theme: 'dark' });
+  assert.equal(themeChoice(ui), 'light');
+  const last = ui.take('/settings');
+  assert.deepEqual(JSON.parse(last.options.body), { theme: 'light' });
+  await respond(last, { ok: true, theme: 'light' });
+  assert.equal(themeChoice(ui), 'light');
+  assert.equal(storage.getItem('dsh-find.theme'), 'light');
+  assert.equal(ui.requests.length, 0);
+});
+
+test('late initial theme read cannot overwrite a choice or migrate stale local theme', async () => {
+  for (const saved of [true, false]) {
+    const storage = memoryStorage({ 'dsh-find.theme': 'light' });
+    const ui = mount({ settings: true, storage });
+    const initial = ui.take('/settings');
+    clickTheme(ui, 'dark');
+    await respond(ui.take('/settings'), { ok: true, theme: 'dark' });
+    await respond(initial, { ok: true, saved, theme: 'auto' });
+    assert.equal(themeChoice(ui), 'dark');
+    assert.equal(storage.getItem('dsh-find.theme'), 'dark');
+    assert.equal(ui.requests.length, 0);
+  }
+});
+
+test('initial Host theme supplies rollback before or after a failed save without replacing a pending choice', async () => {
+  for (const initialFirst of [true, false]) {
+    for (const mirrored of [false, true]) {
+      const storage = memoryStorage(mirrored ? { 'dsh-find.theme': 'auto' } : {});
+      const ui = mount({ settings: true, storage });
+      const initial = ui.take('/settings');
+      clickTheme(ui, 'light');
+      const write = ui.take('/settings');
+      if (initialFirst) {
+        await respond(initial, { ok: true, saved: true, theme: 'dark' });
+        assert.equal(themeChoice(ui), 'light', 'pending choice remains visible');
+        assert.equal(storage.getItem('dsh-find.theme'), 'light');
+      }
+      write.reject(new Error('offline'));
+      await flush();
+      if (!initialFirst) await respond(initial, { ok: true, saved: true, theme: 'dark' });
+      assert.equal(themeChoice(ui), 'dark');
+      assert.equal(storage.getItem('dsh-find.theme'), 'dark');
+      assert.ok(nodes(ui.settingsPanel()).some(node => node.props['data-error'] === 'true'));
+      assert.equal(ui.requests.length, 0);
+    }
+  }
+});
+
+test('late initial theme cannot replace a successful write used for a later failed save', async () => {
+  const storage = memoryStorage();
+  const ui = mount({ settings: true, storage });
+  const initial = ui.take('/settings');
+  clickTheme(ui, 'light');
+  await respond(ui.take('/settings'), { ok: true, theme: 'light' });
+  clickTheme(ui, 'dark');
+  ui.take('/settings').reject(new Error('offline'));
+  await flush();
+  await respond(initial, { ok: true, saved: true, theme: 'auto' });
+  assert.equal(themeChoice(ui), 'light');
+  assert.equal(storage.getItem('dsh-find.theme'), 'light');
+});
+
+test('failed old theme write preserves new choice and final failure restores confirmed theme', async () => {
+  const storage = memoryStorage();
+  const ui = mount({ settings: true, storage });
+  await respond(ui.take('/settings'), { ok: true, saved: true, theme: 'auto' });
+  clickTheme(ui, 'dark');
+  const first = ui.take('/settings');
+  clickTheme(ui, 'light');
+  first.reject(new Error('offline'));
+  await flush();
+  assert.equal(themeChoice(ui), 'light');
+  await respond(ui.take('/settings'), { ok: true, theme: 'light' });
+  clickTheme(ui, 'dark');
+  ui.take('/settings').reject(new Error('offline'));
+  await flush();
+  assert.equal(themeChoice(ui), 'light');
+  assert.equal(storage.getItem('dsh-find.theme'), 'light');
+  clickTheme(ui, 'light'); // Retrying the visible choice must still save after a failure.
+  await respond(ui.take('/settings'), { ok: true, theme: 'light' });
+});
+
+test('local theme migration shares the save queue and old Hosts keep local choices', async () => {
+  const storage = memoryStorage({ 'dsh-find.theme': 'light' });
+  const ui = mount({ settings: true, storage });
+  await respond(ui.take('/settings'), { ok: true, saved: false, theme: 'auto' });
+  const migration = ui.take('/settings');
+  clickTheme(ui, 'dark');
+  assert.equal(ui.requests.length, 0);
+  await respond(migration, { ok: true, theme: 'light' });
+  assert.equal(themeChoice(ui), 'dark');
+  const newest = ui.take('/settings');
+  assert.deepEqual(JSON.parse(newest.options.body), { theme: 'dark' });
+  newest.resolve({ ok: false, status: 404 });
+  await flush();
+  assert.equal(themeChoice(ui), 'dark');
+  assert.equal(storage.getItem('dsh-find.theme'), 'dark');
+});
+
+test('text cards distinguish workspace ids and unregistered paths with equal titles', async () => {
+  const ui = mount();
+  const hits = [
+    { workspaceId: 'a', workspaceTitle: 'project', workspacePath: 'E:/a' },
+    { workspaceId: 'b', workspaceTitle: 'project', workspacePath: 'E:/b' },
+    { workspaceId: 'a', workspaceTitle: 'renamed project', workspacePath: 'E:/a' },
+    { workspacePath: 'E:/orphan-a' }, { workspacePath: 'E:/orphan-b' },
+    { workspacePath: 'e:\\orphan-a\\' },
+    { workspacePath: '/case/A' }, { workspacePath: '/case/a' },
+  ].map((workspace, i) => ({ ...workspace, sessionId: 's' + i, title: 'Session ' + i,
+    snippet: 'keyword', seq: 1, channel: 'conversation', speaker: 'user', occurrences: 1 }));
+  ui.find(ui.byClass('dsh-find-input')).props.onChange({ target: { value: 'keyword' } });
+  ui.button('Find');
+  await respond(ui.take('/search'), { hits, totalHits: hits.length });
+  assert.equal(nodes(ui.render()).filter(ui.byClass('dsh-find-card')).length, 6);
+});
+
+test('global Escape dismisses the media menu and preview before closing the palette', async () => {
+  const ui = mount();
+  await startMedia(ui, 's');
+  await respond(await startBatch(ui), { items: [item('s', 'image.png')], truncated: false });
+  ui.click(ui.byClass('dsh-find-tile'));
+  assert.ok(ui.find(ui.byClass('dsh-find-preview')));
+  ui.find(ui.byClass('dsh-find-tile')).props.onContextMenu(event);
+  assert.ok(ui.find(ui.byClass('dsh-find-menu')));
+  ui.close();
+  assert.ok(ui.render());
+  assert.equal(ui.find(ui.byClass('dsh-find-menu')), undefined);
+  assert.ok(ui.find(ui.byClass('dsh-find-preview')));
+  ui.close();
+  assert.ok(ui.render());
+  assert.equal(ui.find(ui.byClass('dsh-find-preview')), undefined);
+  ui.close();
+  assert.equal(ui.render(), null);
+});
+
+// Exercise the actual FileList component and its ref lifecycle against a shared
+// viewport, while keeping each component's hooks separate (as React does).
+function fileViewport() {
+  const frames = new Map(), listeners = new Set(), observers = [];
+  let sequence = 0, focused = null;
+  const root = {
+    clientTop: 0, clientHeight: 200, scrollTop: 0,
+    getBoundingClientRect: () => ({ top: 40 }),
+    addEventListener(name, callback) { assert.equal(name, 'scroll'); listeners.add(callback); },
+    removeEventListener(name, callback) { assert.equal(name, 'scroll'); listeners.delete(callback); },
+  };
+  const viewport = {
+    requestAnimationFrame(callback) { frames.set(++sequence, callback); return sequence; },
+    cancelAnimationFrame(id) { frames.delete(id); },
+    ResizeObserver: class {
+      constructor(callback) { this.callback = callback; this.targets = new Set(); this.disconnected = false; observers.push(this); }
+      observe(node) { this.targets.add(node); }
+      unobserve(node) { this.targets.delete(node); }
+      disconnect() { this.targets.clear(); this.disconnected = true; }
+    },
+  };
+  const flushFrame = () => {
+    for (const [id, callback] of [...frames]) { frames.delete(id); callback(); }
+  };
+  return {
+    root, viewport, frames, listeners, observers, flushFrame,
+    scrollTo(offset) { root.scrollTop = offset; for (const listener of listeners) listener(); flushFrame(); },
+    resize(height) { root.clientHeight = height; for (const observer of observers) if (!observer.disconnected) observer.callback(); flushFrame(); },
+    mountList(ui, index, top = 0) {
+      let ref, rendered, buttons = new Map();
+      const node = {
+        closest: () => root,
+        getBoundingClientRect: () => ({ top: 40 + top - root.scrollTop }),
+        contains: (target) => target === node || target?.list === node,
+        compareDocumentPosition: (target) => target?.after ? 4 : 2,
+        querySelector(selector) { return buttons.get(Number(selector.match(/data-file-index="(\d+)"/)[1])) || null; },
+        focus() {
+          const previous = focused; focused = node;
+          rendered.props.onFocus({ target: node, currentTarget: node, relatedTarget: previous });
+        },
+      };
+      function read() {
+        const raw = nodes(ui.filePanel()).filter(child => child.type.name === 'FileList')[index];
+        assert.ok(raw, 'expected mounted file list');
+        rendered = ui.renderFileList(raw.type, raw.props, index);
+        if (rendered.props.ref !== ref) { ref?.(null); ref = rendered.props.ref; ref?.(node); }
+        buttons = new Map();
+        for (const row of rendered.children.flat()) {
+          const props = nodes(row).find(ui.byClass('dsh-find-file-name')).props;
+          const button = {
+            list: node, props, row,
+            closest: () => ({ getAttribute: () => String(row.props['data-file-index']) }),
+            focus() { focused = button; props.onFocus?.(); },
+          };
+          buttons.set(row.props['data-file-index'], button);
+          props.ref?.(button);
+        }
+        return rendered;
+      }
+      return {
+        read, node,
+        titles: () => nodes(read()).filter(ui.byClass('dsh-find-file-name')).map(button => button.children[0]),
+        enter(after = false) {
+          rendered.props.onFocus({ target: node, currentTarget: node, relatedTarget: { after } });
+          read();
+        },
+        focus(index) { assert.ok(buttons.has(index)); buttons.get(index).focus(); read(); },
+        focused: () => focused?.row?.props['data-file-index'],
+        key(key, shiftKey = false) {
+          let prevented = false;
+          rendered.props.onKeyDown({ target: focused, key, shiftKey, preventDefault() { prevented = true; } });
+          read();
+          return prevented;
+        },
+        blur() { rendered.props.onBlur({ currentTarget: node, relatedTarget: null }); focused = null; read(); },
+        unmount() { ref?.(null); ref = undefined; ui.unmountFileList(index); },
+      };
+    },
+  };
+}
+const manyFiles = (count, prefix = 'f') => Array.from({ length: count }, (_, i) => ({
+  id: prefix + i, name: prefix + i + '.txt', speaker: 'user', kind: 'file', canReveal: true,
+}));
+const fileLists = ui => nodes(ui.filePanel()).filter(node => node.type.name === 'FileList');
+
+async function loadFileRows(ui, session, items) {
+  fileRow(ui, session);
+  await respond(ui.take('/files/session', session), { items });
+  ui.publishFiles();
+}
+
+test('10,000 files mount only visible and buffered rows across shared scroll and resize windows', async () => {
+  const view = fileViewport(), ui = mount({ viewport: view.viewport });
+  await startFiles(ui, 'first', 'second');
+  fileWorkspace(ui);
+  await loadFileRows(ui, 'first', manyFiles(10000));
+  await loadFileRows(ui, 'second', manyFiles(10000, 'g'));
+  const first = view.mountList(ui, 0), second = view.mountList(ui, 1, 300100);
+  assert.equal(first.titles().length, 0);
+  assert.equal(second.titles().length, 0);
+  assert.equal(view.listeners.size, 1);
+  assert.equal(view.observers.length, 1);
+  view.flushFrame();
+  const initial = first.titles();
+  assert.ok(initial.includes('f0.txt'));
+  assert.ok(initial.length < 30, 'must create fewer than 30 file buttons, not all 10,000');
+  assert.deepEqual(second.titles(), []);
+  const height = first.read().props.style.height;
+  assert.equal(height, 300010);
+  view.scrollTo(150000);
+  const middle = first.titles();
+  assert.ok(middle.includes('f5000.txt'));
+  assert.equal(middle.includes('f0.txt'), false);
+  assert.ok(middle.length < 30);
+  assert.equal(first.read().props.style.height, height);
+  view.resize(400);
+  assert.ok(first.titles().length > middle.length);
+  assert.ok(first.titles().length < 50);
+  view.scrollTo(300500);
+  assert.deepEqual(first.titles(), []);
+  assert.ok(second.titles().includes('g0.txt'));
+  first.unmount(); second.unmount();
+  assert.equal(view.listeners.size, 0);
+  assert.equal(view.frames.size, 0);
+  assert.ok(view.observers.every(observer => observer.disconnected));
+});
+
+test('file windows update after filtering and collapsing, retain hierarchy, and clean up on unmount', async () => {
+  const view = fileViewport(), ui = mount({ viewport: view.viewport });
+  const items = manyFiles(10000);
+  for (let i = 0; i < items.length; i++) items[i].speaker = i === 5000 ? 'assistant' : 'user';
+  await startFiles(ui, 's'); fileWorkspace(ui);
+  await loadFileRows(ui, 's', items);
+  let list = view.mountList(ui, 0);
+  list.read(); view.flushFrame(); view.scrollTo(150000);
+  assert.ok(list.titles().includes('f5000.txt'));
+  filePanelClick(ui, node => node.props['data-speaker'] === 'user');
+  // The browser clamps scrollTop when the document shrinks.
+  view.root.scrollTop = 0;
+  list.read(); view.flushFrame();
+  assert.deepEqual(list.titles(), ['f5000.txt']);
+  assert.equal(list.read().props.style.height, 40);
+  assert.ok(nodes(ui.filePanel()).some(node => node.props['aria-expanded'] === true && ui.byClass('dsh-find-session-row')(node)));
+  fileRow(ui, 's');
+  assert.equal(fileLists(ui).length, 0);
+  list.unmount();
+  assert.equal(view.listeners.size, 0);
+  assert.equal(view.frames.size, 0);
+  fileRow(ui, 's');
+  list = view.mountList(ui, 0); list.read(); view.flushFrame();
+  assert.deepEqual(list.titles(), ['f5000.txt']);
+  assert.equal(ui.requests.length, 0);
+  fileWorkspace(ui); list.unmount();
+  assert.equal(fileLists(ui).length, 0);
+  assert.ok(view.observers.every(observer => observer.disconnected));
+});
+
+test('file keyboard entry and navigation reach unmounted rows and preserve focused rows during scroll', async () => {
+  const view = fileViewport(), ui = mount({ viewport: view.viewport });
+  await startFiles(ui, 's'); fileWorkspace(ui);
+  await loadFileRows(ui, 's', manyFiles(10000));
+  const list = view.mountList(ui, 0);
+  list.read(); view.flushFrame(); view.scrollTo(150000);
+  list.read(); list.enter();
+  assert.equal(list.focused(), 0);
+  assert.ok(list.titles().includes('f0.txt'));
+  assert.equal(list.key('End'), true);
+  assert.equal(list.focused(), 9999);
+  assert.equal(list.key('Tab'), false, 'Tab must leave at the last file');
+  list.blur();
+  view.scrollTo(150000); list.read(); list.enter(true);
+  assert.equal(list.focused(), 9999, 'reverse Tab enters at the last file');
+  assert.equal(list.key('Home'), true);
+  assert.equal(list.focused(), 0);
+  view.flushFrame(); list.read();
+  for (let i = 1; i <= 25; i++) { assert.equal(list.key('Tab'), true); assert.equal(list.focused(), i); }
+  assert.equal(list.key('ArrowDown'), true); assert.equal(list.focused(), 26);
+  assert.equal(list.key('ArrowUp'), true); assert.equal(list.focused(), 25);
+  assert.equal(list.key('Tab', true), true); assert.equal(list.focused(), 24);
+  view.scrollTo(150000);
+  assert.ok(list.titles().includes('f24.txt'), 'scrolling must not remove the focused file');
+  assert.ok(list.titles().length < 30, 'a focus pin adds at most one row');
+  list.blur(); assert.equal(list.titles().includes('f24.txt'), false);
+  list.enter(); assert.equal(list.key('Tab', true), false, 'reverse Tab leaves at the first file');
+  list.unmount();
+});
+
+test('virtual files retain reveal actions, busy/errors, unavailable status and correct row spacing', async () => {
+  const view = fileViewport(), ui = mount({ viewport: view.viewport });
+  const items = manyFiles(10000); items[1].canReveal = false;
+  await startFiles(ui, 's'); fileWorkspace(ui);
+  await loadFileRows(ui, 's', items);
+  const list = view.mountList(ui, 0); list.read(); view.flushFrame();
+  const rows = () => list.read().children.flat();
+  const filename = row => nodes(row).find(ui.byClass('dsh-find-file-name'));
+  assert.equal(rows()[1].props['aria-posinset'], 2);
+  assert.equal(rows()[1].props['aria-setsize'], 10000);
+  assert.equal(filename(rows()[1]).props['aria-disabled'], true);
+  assert.equal(filename(rows()[1]).props.onClick, undefined);
+  assert.ok(nodes(rows()[1]).some(node => node.children.includes('This file cannot be located on this machine.')));
+  assert.equal(rows()[2].props.style.top - rows()[1].props.style.top, 52);
+  filename(rows()[0]).props.onClick();
+  let busy = rows()[0];
+  assert.equal(filename(busy).props['aria-busy'], true);
+  assert.equal(filename(busy).props.onClick, undefined);
+  assert.equal(rows()[1].props.style.top - busy.props.style.top, 52);
+  await respond(ui.take('/files/reveal', 'f0'), { ok: false, error: 'not-found' });
+  assert.ok(nodes(rows()[0]).some(node => node.props.role === 'alert' && node.children.includes('File not found. It may have been removed.')));
+  view.flushFrame(); view.scrollTo(150000); list.read();
+  view.scrollTo(0);
+  assert.ok(nodes(rows()[0]).some(node => node.children.includes('File not found. It may have been removed.')));
+  filename(rows()[0]).props.onClick();
+  await respond(ui.take('/files/reveal', 'f0'), { ok: true });
+  assert.equal(rows()[1].props.style.top - rows()[0].props.style.top, 30);
+  list.unmount();
+});
+
+test('file filters are reused per items array for counts, rendering, updates and previous filter combinations', async () => {
+  const ui = mount(); let reads = 0;
+  const tracked = manyFiles(10000).map((file, i) => ({ ...file, kind: i % 2 ? 'image' : 'file',
+    get speaker() { reads++; return i % 2 ? 'assistant' : 'user'; },
+  }));
+  await startFiles(ui, 'first', 'second'); fileWorkspace(ui);
+  const initialMediaToggle = nodes(ui.filePanel()).find(node => node.type === 'label' && nodes(node).some(child => child.children?.includes('Hide Images/Videos')));
+  nodes(initialMediaToggle).find(node => node.type === 'input').props.onChange({ target: { checked: false } });
+  await loadFileRows(ui, 'first', tracked);
+  reads = 0; // Exclude the Host payload validation; count display filtering only.
+  assert.equal(fileLists(ui)[0].props.items.length, 10000);
+  assert.equal(reads, 10000, 'count and render share one filter pass');
+  const original = fileLists(ui)[0].props.items;
+  ui.filePanel(); ui.filePanel();
+  assert.equal(reads, 10000);
+  await loadFileRows(ui, 'second', manyFiles(1, 'other'));
+  ui.filePanel();
+  assert.equal(reads, 10000, 'loading another session must reuse the first session filter');
+  filePanelClick(ui, node => node.props['data-speaker'] === 'user');
+  assert.equal(fileLists(ui)[0].props.items.length, 5000);
+  assert.equal(reads, 20000);
+  filePanelClick(ui, node => node.props['data-speaker'] === 'user');
+  assert.equal(fileLists(ui)[0].props.items, original);
+  assert.equal(reads, 20000, 'returning to a previous filter reuses its result');
+  const label = nodes(ui.filePanel()).find(node => node.type === 'label' && nodes(node).some(child => child.children?.includes('Hide Images/Videos')));
+  nodes(label).find(node => node.type === 'input').props.onChange({ target: { checked: true } });
+  assert.equal(fileLists(ui)[0].props.items.length, 5000);
+  assert.equal(reads, 30000);
+  assert.equal(fileLists(ui)[0].props.items.every(file => file.kind === 'file'), true);
+  fileRow(ui, 'first'); fileRow(ui, 'first');
+  assert.equal(reads, 30000);
+  // A replaced items array must never return the old cached result.
+  const entry = fileState(ui, 'first');
+  entry.items = manyFiles(1, 'replacement');
+  assert.deepEqual(Array.from(fileLists(ui)[0].props.items, file => file.id), ['replacement0']);
+});
+
+test('file list preserves native buttons and statuses without viewport observation support', async () => {
+  const ui = mount();
+  const items = manyFiles(3); items[1].canReveal = false;
+  await startFiles(ui, 's'); fileWorkspace(ui);
+  await loadFileRows(ui, 's', items);
+  const raw = fileLists(ui)[0];
+  const list = ui.renderFileList(raw.type, raw.props);
+  const buttons = nodes(list).filter(ui.byClass('dsh-find-file-name'));
+  assert.equal(buttons.length, 3);
+  assert.equal(list.props['data-windowed'], undefined);
+  assert.equal(list.props.ref, undefined);
+  assert.equal(list.props.tabIndex, undefined);
+  assert.ok(buttons.every(button => button.props.tabIndex === undefined));
+  assert.equal(buttons[1].props.onClick, undefined);
+  assert.equal(buttons[1].props['aria-disabled'], true);
+  buttons[0].props.onClick();
+  await respond(ui.take('/files/reveal', 'f0'), { ok: true });
 });
