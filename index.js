@@ -110,6 +110,45 @@ async function mapLimit(items, limit, run, signal) {
   return results;
 }
 
+/* Search calls have no service-level cancellation argument. Share their budget
+   across requests using the same service, including calls whose client left. */
+const searchPools = new WeakMap();
+
+function pumpSearch(pool) {
+  while (pool.active < DEFAULTS.concurrency && pool.queue.size > 0) {
+    const job = pool.queue.values().next().value;
+    pool.queue.delete(job);
+    pool.active += 1;
+    Promise.resolve().then(() => {
+      job.signal?.throwIfAborted();
+      return job.run();
+    }).finally(() => {
+      job.signal?.removeEventListener('abort', job.onAbort);
+      // An aborted caller can finish early, but only settled I/O frees a slot.
+      pool.active -= 1;
+      pumpSearch(pool);
+    }).then(job.resolve, job.reject);
+  }
+}
+
+function searchCall(sessionQuery, run, signal) {
+  signal?.throwIfAborted();
+  let pool = searchPools.get(sessionQuery);
+  if (pool === undefined) {
+    pool = { active: 0, queue: new Set() };
+    searchPools.set(sessionQuery, pool);
+  }
+  return new Promise((resolve, reject) => {
+    const job = { run, signal, resolve, reject, onAbort: () => {
+      pool.queue.delete(job);
+      reject(signal.reason);
+    } };
+    signal?.addEventListener('abort', job.onAbort, { once: true });
+    pool.queue.add(job);
+    pumpSearch(pool);
+  });
+}
+
 function sendJson(res, status, body) {
   const text = JSON.stringify(body);
   res.writeHead(status, {
@@ -383,7 +422,7 @@ async function runSearch(ctx, query, options, signal) {
   const scanned = await mapLimit(targets, options.concurrency, async (record) => {
     let documents;
     try {
-      documents = await sessionQuery.filterEvents(record.header.id, filters);
+      documents = await searchCall(sessionQuery, () => sessionQuery.filterEvents(record.header.id, filters), signal);
     } catch (err) {
       return null;
     }
@@ -391,7 +430,7 @@ async function runSearch(ctx, query, options, signal) {
 
     let events;
     try {
-      const snapshot = await sessionQuery.readSession(record.header.id);
+      const snapshot = await searchCall(sessionQuery, () => sessionQuery.readSession(record.header.id), signal);
       if (signal?.aborted) return null;
       events = Array.isArray(snapshot?.events) ? snapshot.events : [];
     } catch (err) {
@@ -1002,16 +1041,33 @@ function availableMedia(items, sizes) {
 /* The Client may only act on media it was actually shown, so every served item
    is remembered by id. Absolute paths never travel back from the browser — the
    reveal/delete routes resolve the id here instead. */
+const MEDIA_INDEX_LIMIT = 20000;
 const mediaIndex = new Map();
+
+function knownMedia(id) {
+  const entry = mediaIndex.get(id);
+  if (entry !== undefined) {
+    mediaIndex.delete(id);
+    mediaIndex.set(id, entry);
+  }
+  return entry;
+}
 
 function rememberMedia(item) {
   if (item === null || typeof item !== 'object' || typeof item.id !== 'string') return;
+  let entry;
   if (item.source === 'attachment') {
-    mediaIndex.set(item.id, { source: 'attachment', hex: item.id.slice(4), kind: item.kind });
-    return;
-  }
-  if (item.source === 'file' && typeof item.path === 'string') {
-    mediaIndex.set(item.id, { source: 'file', path: item.path, kind: item.kind });
+    entry = { source: 'attachment', hex: item.id.slice(4), kind: item.kind };
+  } else if (item.source === 'file' && typeof item.path === 'string') {
+    entry = { source: 'file', path: item.path, kind: item.kind };
+  } else return;
+  // Browsing again renews a registration; an id alone never recreates one.
+  mediaIndex.delete(item.id);
+  mediaIndex.set(item.id, entry);
+  while (mediaIndex.size > MEDIA_INDEX_LIMIT) {
+    const oldest = mediaIndex.keys().next().value;
+    mediaIndex.delete(oldest);
+    forgetThumbnail(oldest);
   }
 }
 
@@ -1602,6 +1658,7 @@ function serveAttachment(res, req) {
     sendJson(res, 400, { error: 'bad-id' });
     return;
   }
+  knownMedia('att:' + hex);
   const target = join(dshHome(), ...ATTACHMENT_OBJECTS, hex.slice(0, 2), hex);
   return streamFile(res, req, target);
 }
@@ -1613,6 +1670,7 @@ function serveMediaFile(res, req) {
     sendJson(res, 415, { error: 'unsupported-media' });
     return;
   }
+  knownMedia('file:' + target);
   return streamFile(res, req, target, mediaType);
 }
 
@@ -1881,7 +1939,7 @@ async function serveMediaThumbnail(res, req, params) {
   }
   const id = params.get('id');
   if (!id || params.getAll('id').length !== 1 || params.has('path')) return sendJson(res, 400, { error: 'bad-id' });
-  const entry = mediaIndex.get(id);
+  const entry = knownMedia(id);
   if (entry === undefined) return sendJson(res, 404, { error: 'unknown-media' });
   if (entry.kind !== 'image') return sendJson(res, 415, { error: 'unsupported-image' });
   const target = thumbnailTarget(entry);
@@ -1894,7 +1952,7 @@ async function serveMediaThumbnail(res, req, params) {
   try {
     const bytes = await requestThumbnail(id, target, controller.signal);
     if (res.destroyed) return;
-    const latest = mediaIndex.get(id);
+    const latest = knownMedia(id);
     if (latest?.kind !== 'image' || thumbnailTarget(latest) !== target) {
       return sendJson(res, 404, { error: 'unknown-media' });
     }
@@ -1916,7 +1974,7 @@ async function serveMediaThumbnail(res, req, params) {
 
 function serveMediaReveal(res, req) {
   const id = readParams(req).get('id') ?? '';
-  const entry = mediaIndex.get(id);
+  const entry = knownMedia(id);
   if (entry === undefined) {
     sendJson(res, 404, { error: 'unknown-media' });
     return;
@@ -1949,7 +2007,7 @@ function serveMediaDelete(res, req) {
     return;
   }
   const id = readParams(req).get('id') ?? '';
-  const entry = mediaIndex.get(id);
+  const entry = knownMedia(id);
   if (entry === undefined) {
     sendJson(res, 404, { error: 'unknown-media' });
     return;

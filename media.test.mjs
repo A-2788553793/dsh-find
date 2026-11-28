@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
+import cp from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
-import { Readable } from 'node:stream';
+import { PassThrough, Readable, Writable } from 'node:stream';
 import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { apply } from './index.js';
@@ -197,11 +200,164 @@ test('a disconnected aggregate request does not schedule further stats or titles
   assert.equal(serverResponse.headersSent, false);
 });
 
+// Keep this policy boundary explicit: the index must stay bounded without a
+// test-only knob or a public registry API.
+const mediaIndexLimit = 20000;
+const registeredImage = (key) => ({ type: 'image', attachment: {
+  attachmentId: key.toString(16).padStart(64, '0'), mediaType: 'image/png', name: 'image-' + key,
+} });
+const registeredId = (key) => 'att:' + key.toString(16).padStart(64, '0');
+const mediaAction = (action, id) => '/' + action + '?id=' + encodeURIComponent(id);
+
+async function mediaError(request, action, id, status, error) {
+  const response = await request(mediaAction(action, id), undefined, action === 'delete' ? 'POST' : 'GET');
+  assert.equal(response.status, status);
+  assert.deepEqual(JSON.parse(response.body), { error });
+}
+
+test('media registry bounds overflow, keeps accessed items hot and renews registrations only by browsing', { timeout: 15000 }, async (t) => {
+  const coldPath = file('registry-cold.mp4');
+  const content = [text(coldPath), ...Array.from({ length: mediaIndexLimit - 1 }, (_, i) => registeredImage(100000 + i))];
+  const entry = session('registry', 1, [{ type: 'user/message', seq: 1, data: { content } }]);
+  const { request } = await mount(t, [entry]);
+  t.mock.method(fs.promises, 'stat', async (path) => {
+    if (path !== coldPath) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    return { isFile: () => true, size: 1 };
+  });
+  const unlink = t.mock.method(fs, 'unlinkSync', () => { throw new Error('must not delete an evicted file'); });
+  const exists = t.mock.method(fs, 'existsSync', () => false);
+  const lstat = t.mock.method(fs.promises, 'lstat', async () => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }); });
+  const show = async (blocks) => {
+    entry.events[0].data.content = blocks;
+    return json(request, '/session?id=registry');
+  };
+  assert.equal((await show(content)).total, mediaIndexLimit);
+  // Old identities are still known at capacity; actions and previews add heat.
+  const hot = [100000, 100001, 100002, 100003, 100004].map(registeredId);
+  await mediaError(request, 'delete', hot[0], 403, 'attachment-protected');
+  await mediaError(request, 'thumbnail', hot[1], 404, 'not-found');
+  await mediaError(request, 'reveal', hot[2], 404, 'not-found');
+  const preview = await request('/attachment?sha=' + hot[4].slice(4));
+  assert.equal(preview.status, 404);
+  assert.deepEqual(JSON.parse(preview.body), { error: 'not-found' });
+  // Re-registering an existing identity must also refresh recency.
+  await show([registeredImage(100003)]);
+  await show(Array.from({ length: 5 }, (_, i) => registeredImage(200000 + i)));
+  const cold = 'file:' + coldPath;
+  const evictedAttachment = registeredId(100005);
+  const statCalls = lstat.mock.callCount();
+  const existsCalls = exists.mock.callCount();
+  for (const id of [cold, evictedAttachment]) {
+    for (const action of ['thumbnail', 'reveal', 'delete']) {
+      await mediaError(request, action, id, 404, 'unknown-media');
+    }
+  }
+  assert.equal(unlink.mock.callCount(), 0);
+  assert.equal(exists.mock.callCount(), existsCalls, 'unknown IDs never reach the filesystem');
+  assert.equal(lstat.mock.callCount(), statCalls);
+  const forged = await request(mediaAction('delete', cold) + '&path=' + encodeURIComponent(coldPath), undefined, 'POST');
+  assert.deepEqual(JSON.parse(forged.body), { error: 'unknown-media' });
+  assert.equal(forged.status, 404);
+  for (const id of hot) await mediaError(request, 'delete', id, 403, 'attachment-protected');
+  // Exactly one cold file and the next four cold attachments were removed.
+  await mediaError(request, 'delete', registeredId(100008), 404, 'unknown-media');
+  await mediaError(request, 'delete', registeredId(100009), 403, 'attachment-protected');
+  const renewed = await show([registeredImage(100005)]);
+  assert.equal(renewed.items[0].id, evictedAttachment);
+  await mediaError(request, 'delete', evictedAttachment, 403, 'attachment-protected');
+  await mediaError(request, 'delete', registeredId(100010), 404, 'unknown-media');
+  // Previewing an arbitrary id never registers it, even after eviction.
+  const unknown = registeredId(999999);
+  assert.equal((await request('/attachment?sha=' + unknown.slice(4))).status, 404);
+  await mediaError(request, 'thumbnail', unknown, 404, 'unknown-media');
+  await mediaError(request, 'delete', unknown, 404, 'unknown-media');
+});
+
 async function tempDir(t) {
   const dir = await fs.promises.mkdtemp(join(tmpdir(), 'dsh-find-media-test-'));
   t.after(() => fs.promises.rm(dir, { recursive: true, force: true }));
   return dir;
 }
+
+test('evicting a registration during thumbnail work fails closed even after bytes are cached', { timeout: 15000 }, async (t) => {
+  const dir = await tempDir(t);
+  const prior = process.env.DSH_HOME;
+  process.env.DSH_HOME = dir;
+  t.after(() => {
+    if (prior === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = prior;
+  });
+  const key = 300000;
+  const id = registeredId(key);
+  const digest = id.slice(4);
+  const bucket = join(dir, 'attachments', 'v1', 'objects', digest.slice(0, 2));
+  await fs.promises.mkdir(bucket, { recursive: true });
+  const png = Buffer.from('89504e470d0a1a0a00000000', 'hex');
+  const target = join(bucket, digest);
+  await fs.promises.writeFile(target, png);
+  const entry = session('inflight', 1, [user(1, registeredImage(key))]);
+  const { request } = await mount(t, [entry]);
+  const show = () => json(request, '/session?id=inflight');
+  await show();
+  // A deterministic decoder fixture keeps this authorization test independent
+  // of the machine's FFmpeg installation. Production codec tests live separately.
+  const decoder = join(dir, 'tools', 'ffmpeg', 'bin', process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg');
+  const realStat = fs.promises.stat;
+  t.mock.method(fs.promises, 'access', async () => {});
+  t.mock.method(fs.promises, 'stat', (path, ...args) => path === decoder ? { isFile: () => true } : realStat(path, ...args));
+  const spawn = t.mock.method(cp, 'spawn', () => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.kill = () => true;
+    child.stdin = new Writable({
+      write(_chunk, _encoding, done) { done(); },
+      final(done) {
+        done();
+        setImmediate().then(() => {
+          child.stdout.end(png);
+          child.emit('close', 0);
+        });
+      },
+    });
+    return child;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { spawn.mock.restore(); syncBuiltinESMExports(); });
+  const realLstat = fs.promises.lstat;
+  let release, started;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const finalStat = new Promise((resolve) => { started = resolve; });
+  let checks = 0;
+  const lstat = t.mock.method(fs.promises, 'lstat', async (...args) => {
+    const stat = await realLstat(...args);
+    if (++checks === 2) { started(); await gate; }
+    return stat;
+  });
+  const inflight = request(mediaAction('thumbnail', id));
+  await finalStat;
+  try {
+    entry.events = [{ type: 'user/message', seq: 2, data: {
+      content: Array.from({ length: mediaIndexLimit }, (_, i) => registeredImage(400000 + i)),
+    } }];
+    assert.equal((await show()).total, mediaIndexLimit);
+    await mediaError(request, 'delete', id, 404, 'unknown-media');
+  } finally {
+    release();
+  }
+  const response = await inflight;
+  assert.equal(response.status, 404);
+  assert.deepEqual(JSON.parse(response.body), { error: 'unknown-media' });
+  assert.equal(spawn.mock.callCount(), 1);
+  const reads = lstat.mock.callCount();
+  await mediaError(request, 'thumbnail', id, 404, 'unknown-media');
+  assert.equal(lstat.mock.callCount(), reads, 'cached bytes cannot bypass expired registration');
+  entry.events = [user(3, registeredImage(key))];
+  await show();
+  const renewed = await request(mediaAction('thumbnail', id));
+  assert.equal(renewed.status, 200);
+  assert.deepEqual(renewed.body, png);
+  assert.equal(spawn.mock.callCount(), 1, 'valid re-registration may reuse stamped cached bytes');
+});
 
 const previewPath = (target) => '/file?path=' + encodeURIComponent(target);
 

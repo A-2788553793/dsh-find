@@ -25,10 +25,10 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function mount(overrides = {}, archivedSessionIds = []) {
+function mount(overrides = {}, archivedSessionIds = [], sharedSessionQuery) {
   const services = {
     workspaceRegistry: { list: () => workspaces, archivedSessionIds },
-    sessionQuery: {
+    sessionQuery: sharedSessionQuery ?? {
       listSessions: async () => [session('only')],
       filterEvents: async () => [candidate()],
       readSession: async () => ({ events: [user(1)] }),
@@ -56,6 +56,7 @@ function mount(overrides = {}, archivedSessionIds = []) {
     return {
       response: response.promise,
       writes,
+      closeListeners: () => res.listenerCount('close'),
       disconnect() { res.destroyed = true; res.emit('close'); },
     };
   };
@@ -120,6 +121,121 @@ for (const stage of ['listSessions', 'filterEvents', 'readSession', 'readTitleSn
     }
   });
 }
+
+for (const stage of ['filterEvents', 'readSession']) {
+  test('shared search budget survives four cancel/restart rounds during ' + stage, { timeout: 5000 }, async () => {
+    const pending = [];
+    const calls = [];
+    let generation = 0;
+    let active = 0;
+    let peak = 0;
+    let blocked = true;
+    const serviceCall = async (name, id, args) => {
+      calls.push({ name, id, args });
+      peak = Math.max(peak, ++active);
+      try {
+        if (blocked && name === stage) {
+          const gate = deferred();
+          pending.push({ id, ...gate });
+          await gate.promise;
+        }
+        return name === 'filterEvents' ? [candidate()] : { events: [user(1)] };
+      } finally {
+        active -= 1;
+      }
+    };
+    const service = {
+      listSessions: async () => {
+        const round = generation++;
+        return Array.from({ length: 12 }, (_, id) => session(round + '-' + id));
+      },
+      filterEvents: (...args) => serviceCall('filterEvents', args[0], args),
+      readSession: (...args) => serviceCall('readSession', args[0], args),
+      readTitleSnapshots: async () => [],
+    };
+    // Separate route registrations still share the exact same service budget.
+    const starts = [mount({}, [], service), mount({}, [], service)];
+    const cancelled = [];
+    for (let round = 0; round < 4; round++) {
+      const request = starts[round % 2]();
+      cancelled.push(request);
+      await setImmediate();
+      assert.equal(pending.length, 8, 'cancel/restart must not start another batch');
+      assert.equal(active, 8, 'old calls still occupy their slots');
+      request.disconnect();
+      await setImmediate();
+      assert.equal(request.closeListeners(), 0, 'cancelled callers settle before their I/O');
+    }
+    const current = starts[0]();
+    await setImmediate();
+    assert.equal(pending.length, 8);
+    // A different service must not be held behind this stalled service.
+    assert.equal((await mount()().response).status, 200);
+    pending[0].resolve();
+    await setImmediate();
+    assert.equal(pending.length, 9, 'one real completion frees exactly one slot');
+    assert.equal(pending[8].id, '4-0', 'cancelled queued generations never run');
+    assert.equal(active, 8);
+    assert.equal(peak, 8);
+    blocked = false;
+    // Late rejections must be handled and release slots just like success.
+    for (const [index, gate] of pending.entries()) {
+      if (index % 2) gate.reject(new Error('late service failure'));
+      else gate.resolve();
+    }
+    const { status, body } = await current.response;
+    assert.equal(status, 200);
+    assert.equal(body.hits.length, 12);
+    assert.equal(active, 0);
+    assert.equal(peak, 8);
+    assert.ok(calls.every(({ id }) => id.startsWith('0-') || id.startsWith('4-')));
+    for (const { name, args } of calls) {
+      if (name === 'readSession') assert.equal(args.length, 1);
+      else assert.deepEqual(args, [args[0], [
+        { kind: 'text', text: query },
+        { kind: 'type', values: ['user/message', 'assistant/message', 'tool/result'] },
+      ]]);
+    }
+    for (const request of cancelled) assert.deepEqual(request.writes, []);
+  });
+}
+
+test('simultaneous live searches share one combined filter and replay limit and recover from throws', { timeout: 5000 }, async () => {
+  let active = 0;
+  let peak = 0;
+  let mixed = false;
+  const stages = { filterEvents: 0, readSession: 0 };
+  const call = async (stage, id) => {
+    peak = Math.max(peak, ++active);
+    stages[stage] += 1;
+    mixed ||= stages.filterEvents > 0 && stages.readSession > 0;
+    try {
+      await setImmediate();
+      if (id === 'broken') throw new Error('unreadable');
+      return stage === 'filterEvents' ? [candidate()] : { events: [user(1)] };
+    } finally {
+      active -= 1;
+      stages[stage] -= 1;
+    }
+  };
+  const start = mount({
+    listSessions: async () => [...Array.from({ length: 11 }, (_, id) => session(String(id))), session('broken'), session('sync')],
+    filterEvents: (id) => {
+      if (id === 'sync') throw new Error('synchronous index failure');
+      return call('filterEvents', id);
+    },
+    readSession: (id) => call('readSession', id),
+  });
+  const responses = await Promise.all(Array.from({ length: 4 }, () => start().response));
+  assert.equal(peak, 8);
+  assert.equal(active, 0);
+  assert.equal(mixed, true, 'filter and replay calls overlap within one shared budget');
+  for (const { status, body } of responses) {
+    assert.equal(status, 200);
+    assert.equal(body.hits.length, 11);
+  }
+  assert.equal((await start().response).body.hits.length, 11, 'failed calls do not leak slots');
+});
 
 test('raw event traversal stops only when both per-session channels are full', async () => {
   let visitedTail = 0;
