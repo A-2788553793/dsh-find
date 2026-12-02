@@ -16,12 +16,14 @@ function defaultFilters() {
 
 function mount(applyPlugin = apply) {
   let route;
-  applyPlugin({ get: () => undefined, webServer: { register: (value) => { route = value; } } });
+  applyPlugin({ get: (key) => key === 'connection' ? { requestRejection: () => undefined } : undefined, webServer: { register: (value) => { route = value; } } });
   return (method = 'GET', body, raw = false) => new Promise((resolve) => {
     const req = new EventEmitter();
     req.url = '/dsh-find/settings';
     req.method = method;
+    req.headers = { 'content-type': 'application/json' };
     const res = new EventEmitter();
+    res.setHeader = () => {};
     res.writeHead = (status) => { res.statusCode = status; };
     res.end = (text) => resolve({ status: res.statusCode, body: JSON.parse(text) });
     route.handler(req, res);

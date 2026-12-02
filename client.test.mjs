@@ -16,6 +16,7 @@ function mount({ IntersectionObserver, viewport = {}, storage, settings = false 
   const fileTimers = new Map();
   const retryTimers = new Map();
   const revoked = [];
+  const cleanups = [];
   let notifications = 0;
   let timerId = 0;
   let activeFiles = 0;
@@ -72,13 +73,15 @@ function mount({ IntersectionObserver, viewport = {}, storage, settings = false 
   };
   runInNewContext(source, {
     window: { __ModuleLoader__: { load: ({ factory }) => { plugin = factory(() => react); } }, localStorage: storage, innerWidth: 1200, innerHeight: 800, IntersectionObserver, setTimeout: setTimer, ...viewport },
-    document: { addEventListener(name, listen) { if (name === 'keydown') keydown = listen; } },
+    document: { addEventListener(name, listen) { if (name === 'keydown') keydown = listen; }, removeEventListener() {} },
     URL: { createObjectURL: (blob) => 'blob:' + blob.id, revokeObjectURL: (url) => revoked.push(url) },
     navigator: { language: 'en' }, fetch, AbortController, URLSearchParams, console, setTimeout: setTimer, clearTimeout: (id) => { fileTimers.delete(id); retryTimers.delete(id); },
   }, { filename: 'client.js' });
   plugin.apply({
     get() {},
-    effect(fn, name) { if (name === 'dsh-find: ctrl+f capture') fn(); },
+    effect(fn, name) {
+      if (name === 'dsh-find: ctrl+f capture' || name === 'dsh-find: request lifecycle') cleanups.push(fn());
+    },
     slots: { inject: (name, fn) => fn(), register: ({ name }, component) => { if (name === 'shell.overlay') palette = component; if (name === 'settings.section') settingsSection = component; } },
   });
   function render() {
@@ -146,6 +149,7 @@ function mount({ IntersectionObserver, viewport = {}, storage, settings = false 
       return requests.splice(index, 1)[0];
     },
     close: () => keydown({ ...event, key: 'Escape' }),
+    dispose: () => cleanups.splice(0).reverse().forEach((cleanup) => cleanup()),
   };
 }
 
@@ -199,7 +203,7 @@ test('only the visible tab derives data and creates text hits; returning preserv
   assert.ok(ui.find(ui.byClass('dsh-find-tile')));
   ui.tab('Files');
   textReads = mediaReads = 0;
-  await respond(ui.take('/files/tree'), { workspaces: [] });
+  await flush();
   assert.equal(highlights().length, 0);
   assert.equal(textReads, 0);
   assert.equal(mediaReads, 0);
@@ -327,9 +331,10 @@ test('newer manual reads and deletes win over in-flight batch results', async ()
   ui.row('manual');
   const manual = ui.take('/media/session', 'manual');
   ui.find((node) => node.props.title === 'gone.png').props.onContextMenu(event);
-  ui.button('Delete');
-  ui.button('Confirm delete');
-  await respond(ui.take('/media/delete', 'gone.png'), { ok: true });
+  ui.button('Move to recovery folder');
+  ui.button('Confirm move');
+  await respond(ui.take('/media/delete', 'gone.png'), { ok: true, trashPath: 'E:/outputs/.dsh-find-trash/recovery/gone.png' });
+  assert.ok(ui.find(ui.byClass('dsh-find-notice')).children.includes('Moved to recovery folder: E:/outputs/.dsh-find-trash/recovery/gone.png'));
   await respond(batch, { truncated: false, items: [gone, { ...gone, sessionId: 'other' }, item('manual', 'old.png')] });
   assert.equal(ui.state('manual'), 'loading');
   await respond(manual, { items: [{ ...gone, sessionId: 'manual' }, item('manual', 'fresh.png')] });
@@ -355,7 +360,7 @@ const filePayload = (id) => ({ items: [
 
 async function startFiles(ui, ...ids) {
   ui.tab('Files');
-  await respond(ui.take('/files/tree'), tree(...ids));
+  await respond(ui.take('/media/tree'), tree(...ids));
 }
 
 test('file bulk load shares four slots with manual reads and retries, with manual priority', async () => {
@@ -397,7 +402,7 @@ test('file rescan aborts old reads and shares their slots until they settle', as
   assert.equal(old.length, 4);
   fileButton(ui, 'Rescan');
   assert.ok(old.every((request) => request.signal.aborted));
-  await respond(ui.take('/files/tree'), tree('same'));
+  await respond(ui.take('/media/tree'), tree('same'));
   fileWorkspace(ui);
   fileRow(ui, 'same');
   assert.equal(ui.requests.length, 0);
@@ -557,6 +562,8 @@ test('image requests prioritize onscreen tiles, recover from busy, and preserve 
   returned.resolve({ ok: false, status: 503, json: async () => ({ error: 'thumbnail-decoder-unavailable' }) });
   await flush();
   assert.equal(ui.retryTimers.size, 1);
+  assert.equal(images[4].attrs.has('data-failed'), true);
+  assert.ok(ui.find(ui.byClass('dsh-find-thumbnail-unavailable')).children.includes('Thumbnail unavailable; click to view the original'));
   ui.advanceRetries();
   await flush();
   const recovered = ui.take(thumbnail, ids[1]);
@@ -1137,6 +1144,157 @@ test('text cards distinguish workspace ids and unregistered paths with equal tit
   ui.button('Find');
   await respond(ui.take('/search'), { hits, totalHits: hits.length });
   assert.equal(nodes(ui.render()).filter(ui.byClass('dsh-find-card')).length, 6);
+});
+
+test('multiple matched content blocks have distinct row identities and preserve whitespace and Unicode highlights', async () => {
+  const ui = mount();
+  ui.find(ui.byClass('dsh-find-input')).props.onChange({ target: { value: 'i\u0307 tail' } });
+  ui.button('Find');
+  const hits = [0, 2].map((contentIndex) => ({ sessionId: 'same', title: 'Same message', seq: 7,
+    channel: 'conversation', speaker: 'assistant', snippet: '😀İ\n\tTAIL rest', occurrences: 1,
+    location: { contentIndex } }));
+  await respond(ui.take('/search'), { hits, totalHits: 2 });
+  const rows = nodes(ui.render()).filter(ui.byClass('dsh-find-row'));
+  assert.equal(new Set(rows.map((row) => row.props.key)).size, 2);
+  assert.ok(rows.every((row) => row.type === 'button' && row.props.type === 'button'));
+  const highlight = nodes(rows[0]).find((node) => node.type.name === 'Highlighted');
+  const rendered = highlight.type(highlight.props);
+  assert.equal(nodes(rendered).find((node) => node.type === 'mark').children[0], 'İ\n\tTAIL');
+  assert.equal(rendered.children.flat().filter((value) => typeof value === 'string').join(''), '😀 rest');
+});
+
+test('Enter submits only from the search input and never during IME composition', async () => {
+  const ui = mount();
+  const input = ui.find(ui.byClass('dsh-find-input'));
+  const inputNode = { focus() {}, select() {} };
+  input.props.ref.current = inputNode;
+  input.props.onChange({ target: { value: 'needle' } });
+  const dialog = ui.find((node) => node.props.role === 'dialog');
+  let prevented = 0;
+  const enter = { ...event, key: 'Enter', target: inputNode, preventDefault() { prevented++; } };
+  for (const extra of [{ isComposing: true }, { nativeEvent: { isComposing: true } }, { keyCode: 229 }, { target: {} }]) {
+    dialog.props.onKeyDown({ ...enter, ...extra });
+  }
+  assert.equal(ui.requests.length, 0);
+  assert.equal(prevented, 0);
+  dialog.props.onKeyDown(enter);
+  assert.equal(prevented, 1);
+  await respond(ui.take('/search'), { hits: [], totalHits: 0 });
+});
+
+test('media and files share the first outline and explicit rescans update both tabs', async () => {
+  for (const firstTab of ['Files', 'Images/Videos']) {
+    const ui = mount();
+    ui.tab(firstTab);
+    const outline = ui.take('/media/tree');
+    ui.tab(firstTab === 'Files' ? 'Images/Videos' : 'Files');
+    assert.equal(ui.requests.length, 0);
+    await respond(outline, tree('first'));
+    ui.tab('Files');
+    assert.equal(ui.find((node) => node.type.name === 'FilesPanel').props.files.tree.workspaces[0].sessions[0].sessionId, 'first');
+    fileButton(ui, 'Rescan');
+    const refresh = ui.take('/media/tree');
+    await respond(refresh, tree('second'));
+    ui.tab('Images/Videos');
+    ui.workspace();
+    assert.ok(ui.find((node) => ui.byClass('dsh-find-session-row')(node) && node.props.title === 'second'));
+    assert.equal(ui.requests.length, 0);
+  }
+});
+
+test('a superseded outline cannot overwrite a newer rescan or leave files stuck loading', async () => {
+  const ui = mount();
+  ui.tab('Files');
+  const stale = ui.take('/media/tree');
+  ui.tab('Images/Videos');
+  ui.find((node) => node.type === 'button' && node.children.includes('Rescan')).props.onClick(event);
+  const current = ui.take('/media/tree');
+  assert.equal(stale.signal.aborted, true);
+  await respond(current, tree('new'));
+  await respond(stale, tree('old'));
+  ui.tab('Files');
+  const files = ui.find((node) => node.type.name === 'FilesPanel').props.files;
+  assert.equal(files.loading, false);
+  assert.equal(files.error, false);
+  assert.equal(files.tree.workspaces[0].sessions[0].sessionId, 'new');
+  assert.equal(ui.requests.length, 0);
+});
+
+test('a failed shared outline refresh exposes a retry in an already initialized files tab', async () => {
+  const ui = mount();
+  ui.tab('Files');
+  await respond(ui.take('/media/tree'), tree('old'));
+  ui.tab('Images/Videos');
+  ui.button('Rescan');
+  const refresh = ui.take('/media/tree');
+  ui.tab('Files');
+  assert.equal(ui.find((node) => node.type.name === 'FilesPanel').props.files.loading, true);
+  refresh.reject(new Error('offline'));
+  await flush();
+  const files = ui.find((node) => node.type.name === 'FilesPanel').props.files;
+  assert.equal(files.loading, false);
+  assert.equal(files.error, true);
+  fileButton(ui, 'Retry');
+  await respond(ui.take('/media/tree'), tree('recovered'));
+  const recovered = ui.find((node) => node.type.name === 'FilesPanel').props.files;
+  assert.equal(recovered.error, false);
+  assert.equal(recovered.tree.workspaces[0].sessions[0].sessionId, 'recovered');
+});
+
+test('opening a media location uses POST and native buttons keep media controls keyboard reachable', async () => {
+  const ui = mount();
+  await startMedia(ui, 's');
+  await respond(await startBatch(ui), { items: [item('s', 'image.png')], truncated: false });
+  for (const className of ['dsh-find-ws-head', 'dsh-find-session-row', 'dsh-find-tile']) {
+    assert.equal(ui.find(ui.byClass(className)).type, 'button');
+  }
+  ui.find(ui.byClass('dsh-find-tile')).props.onContextMenu(event);
+  ui.button('Open file location');
+  const reveal = ui.take('/media/reveal', 'image.png');
+  assert.equal(reveal.options.method, 'POST');
+  await respond(reveal, { ok: true });
+  assert.equal(ui.find(ui.byClass('dsh-find-menu')), undefined);
+});
+
+test('save picker streams media directly and aborts a failed writable without reading a Blob', async () => {
+  for (const fails of [false, true]) {
+    const calls = [];
+    const writable = { abort: async () => calls.push('abort') };
+    const ui = mount({ viewport: { showSaveFilePicker: async () => ({ createWritable: async () => writable }) } });
+    await startMedia(ui, 's');
+    await respond(await startBatch(ui), { items: [{ ...item('s', 'image.png'), url: '/dsh-find/media/file?path=stream.png' }], truncated: false });
+    ui.find(ui.byClass('dsh-find-tile')).props.onContextMenu(event);
+    ui.button('Save as…');
+    await flush();
+    ui.take('/media/file').resolve({ ok: true,
+      body: { async pipeTo(target) { assert.equal(target, writable); calls.push('pipe'); if (fails) throw new Error('disk full'); } },
+      blob() { assert.fail('streaming save must not buffer a Blob'); },
+    });
+    await flush();
+    assert.deepEqual(calls, fails ? ['pipe', 'abort'] : ['pipe']);
+    assert.equal(!!ui.find(ui.byClass('dsh-find-menu')), fails);
+  }
+});
+
+test('disposing cancels outstanding search, media and file requests and file publication', async () => {
+  const ui = mount();
+  ui.find(ui.byClass('dsh-find-input')).props.onChange({ target: { value: 'needle' } });
+  ui.button('Find');
+  const search = ui.take('/search');
+  await startMedia(ui, 's');
+  ui.workspace();
+  ui.row('s');
+  const media = ui.take('/media/session', 's');
+  ui.tab('Files');
+  await flush();
+  fileButton(ui, 'Expand all');
+  const file = ui.take('/files/session', 's');
+  ui.dispose();
+  assert.ok([search, media, file].every((request) => request.signal.aborted));
+  await respond(search, { hits: [{ sessionId: 'old', channel: 'conversation', snippet: 'old' }], totalHits: 1 });
+  await respond(media, { items: [item('s', 'old.png')] });
+  await respond(file, filePayload('old'));
+  assert.equal(ui.fileMetrics().timers, 0);
 });
 
 test('global Escape dismisses the media menu and preview before closing the palette', async () => {

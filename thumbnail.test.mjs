@@ -64,7 +64,7 @@ async function mount(t, inspectRequest) {
     readSession: async () => ({ events: [{ type: 'user/message', seq: 1, data: { content } }] }),
     readTitleSnapshots: async () => [],
   };
-  apply({ get: (key) => key === 'sessionQuery' ? sessionQuery : undefined,
+  apply({ get: (key) => key === 'sessionQuery' ? sessionQuery : key === 'connection' ? { requestRejection: () => undefined } : undefined,
     webServer: { register: (value) => { route = value; } } });
   const server = createServer((req, res) => {
     inspectRequest?.(req, res);

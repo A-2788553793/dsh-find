@@ -30,6 +30,7 @@ async function mount(t, sessions = []) {
   const reads = [];
   const titleReads = [];
   const services = {
+    connection: { requestRejection: () => undefined },
     sessionQuery: {
       listSessions: async () => sessions.map(({ header, live }) => ({ header, live })),
       readSession: async (id) => {
@@ -129,9 +130,9 @@ test('aggregate stat pool deduplicates across sessions and keeps session and ite
   assert.deepEqual(reads, ['old', 'archived', 'other-workspace', 'new', 'empty', 'unreadable']);
   assert.deepEqual(titleReads, [['old', 'archived', 'other-workspace', 'new']]);
   assert.deepEqual(payload.items.map(({ sessionId, id }) => [sessionId, id]), [
-    ['new', 'file:' + shared], ['new', 'att:' + hex], ...clips.slice(6).map((path) => ['new', 'file:' + path]),
-    ['old', 'file:' + shared], ...clips.slice(0, 6).map((path) => ['old', 'file:' + path]),
-    ['other-workspace', 'file:' + shared], ['archived', 'file:' + shared],
+    ['new', 'file:' + shared.toLowerCase()], ['new', 'att:' + hex], ...clips.slice(6).map((path) => ['new', 'file:' + path.toLowerCase()]),
+    ['old', 'file:' + shared.toLowerCase()], ...clips.slice(0, 6).map((path) => ['old', 'file:' + path.toLowerCase()]),
+    ['other-workspace', 'file:' + shared.toLowerCase()], ['archived', 'file:' + shared.toLowerCase()],
   ]);
   const [first, attachment] = payload.items;
   assert.deepEqual([first.path, first.speaker, first.seq, first.type, first.bytes, first.title, first.url],
@@ -162,12 +163,42 @@ test('session media stats each unique path once and retains first mentions and m
   assert.deepEqual(reads, ['one']);
   assert.deepEqual(stat.mock.calls.map(({ arguments: args }) => args), [[zero], [missing]]);
   assert.deepEqual(payload.items.map(({ id, speaker, seq, bytes }) => [id, speaker, seq, bytes]), [
-    ['file:' + zero, 'user', 12, 0], ['att:' + hex, 'user', 12, 4],
+    ['file:' + zero.toLowerCase(), 'user', 12, 0], ['att:' + hex, 'user', 12, 4],
   ]);
   assert.deepEqual(payload.counts, { user: 2, assistant: 0, image: 1, video: 1 });
   const unreadable = await request('/session?id=absent');
   assert.equal(unreadable.status, 500);
   assert.equal(JSON.parse(unreadable.body).error, 'media-session-failed');
+});
+
+test('Windows media paths support single backslashes, quoted spaces and case-insensitive normalized identities', async (t) => {
+  const ordinary = file('Photo.PNG');
+  const spaced = file('Folder with spaces/clip one.mp4');
+  const markdown = file('Folder with spaces/picture two.png');
+  const { request } = await mount(t, [session('paths', 1, [
+    assistant(1, text(ordinary.replace(/\//g, '\\'), ordinary.toLowerCase(), '"' + spaced.replace(/\//g, '\\') + '"',
+      '[picture](' + markdown + ')', '`' + file('not-image.png.exe') + '`', file('not-image.jpg.exe'), 'https://example.invalid/a.png')),
+    user(2, text('`' + ordinary.toUpperCase() + '`')),
+  ])]);
+  const stat = t.mock.method(fs.promises, 'stat', async () => ({ isFile: () => true, size: 12 }));
+  const payload = await json(request, '/session?id=paths');
+  assert.deepEqual(payload.items.map(({ id, path, speaker }) => [id, path, speaker]), [
+    ['file:' + ordinary.toLowerCase(), ordinary, 'user'],
+    ['file:' + spaced.toLowerCase(), spaced, 'assistant'],
+    ['file:' + markdown.toLowerCase(), markdown, 'assistant'],
+  ]);
+  assert.deepEqual(stat.mock.calls.map(({ arguments: args }) => args[0]), [ordinary, spaced, markdown]);
+});
+
+test('unregistered local paths and attachment hashes cannot preview or reach the filesystem', async (t) => {
+  const { request } = await mount(t);
+  const stat = t.mock.method(fs.promises, 'stat', async () => { throw new Error('unauthorized read'); });
+  for (const path of [previewPath(file('never-registered-secret.png')), '/attachment?sha=' + 'f'.repeat(64)]) {
+    const response = await request(path);
+    assert.equal(response.status, 404);
+    assert.deepEqual(JSON.parse(response.body), { error: 'unknown-media' });
+  }
+  assert.equal(stat.mock.callCount(), 0);
 });
 
 test('a disconnected aggregate request does not schedule further stats or titles', { timeout: 5000 }, async (t) => {
@@ -210,7 +241,7 @@ const registeredId = (key) => 'att:' + key.toString(16).padStart(64, '0');
 const mediaAction = (action, id) => '/' + action + '?id=' + encodeURIComponent(id);
 
 async function mediaError(request, action, id, status, error) {
-  const response = await request(mediaAction(action, id), undefined, action === 'delete' ? 'POST' : 'GET');
+  const response = await request(mediaAction(action, id), undefined, action === 'delete' || action === 'reveal' ? 'POST' : 'GET');
   assert.equal(response.status, status);
   assert.deepEqual(JSON.parse(response.body), { error });
 }
@@ -243,7 +274,7 @@ test('media registry bounds overflow, keeps accessed items hot and renews regist
   // Re-registering an existing identity must also refresh recency.
   await show([registeredImage(100003)]);
   await show(Array.from({ length: 5 }, (_, i) => registeredImage(200000 + i)));
-  const cold = 'file:' + coldPath;
+  const cold = 'file:' + coldPath.toLowerCase();
   const evictedAttachment = registeredId(100005);
   const statCalls = lstat.mock.callCount();
   const existsCalls = exists.mock.callCount();
@@ -376,7 +407,10 @@ test('file preview serves unchanged full content and single closed, open-ended a
   const target = join(dir, 'fixture.mp4');
   const data = Buffer.from('0123456789');
   await fs.promises.writeFile(target, data);
-  const { request } = await mount(t);
+  const empty = join(dir, 'empty.mp4');
+  await fs.promises.writeFile(empty, '');
+  const { request } = await mount(t, [session('preview', 1, [assistant(1, text('`' + target + '`', '`' + empty + '`'))])]);
+  await json(request, '/session?id=preview');
   const path = previewPath(target);
   const full = await request(path);
   assert.equal(full.status, 200);
@@ -407,8 +441,6 @@ test('file preview serves unchanged full content and single closed, open-ended a
   assert.equal(head.headers['content-length'], '10');
   assert.equal(head.body.length, 0);
 
-  const empty = join(dir, 'empty.mp4');
-  await fs.promises.writeFile(empty, '');
   const fullEmpty = await request(previewPath(empty));
   assert.equal(fullEmpty.status, 200);
   assert.equal(fullEmpty.headers['content-length'], '0');
@@ -454,7 +486,8 @@ test('disconnecting from a partial response destroys its still-open source strea
   const dir = await tempDir(t);
   const target = join(dir, 'in-flight.mp4');
   await fs.promises.writeFile(target, Buffer.alloc(64));
-  const { url } = await mount(t);
+  const { url, request } = await mount(t, [session('stream', 1, [assistant(1, text('`' + target + '`'))])]);
+  await json(request, '/session?id=stream');
   let didRead = false;
   const source = new Readable({
     read() {
@@ -478,5 +511,116 @@ test('disconnecting from a partial response destroys its still-open source strea
   await closed;
   assert.deepEqual(partial, { status: 206, bytes: 4 });
   assert.equal(source.destroyed, true);
-  assert.deepEqual(createStream.mock.calls.map(({ arguments: args }) => args), [[target, { start: 4, end: 31 }]]);
+  assert.deepEqual(createStream.mock.calls.map(({ arguments: args }) => args), [[target.replace(/\\/g, '/'), { start: 4, end: 31 }]]);
+});
+
+test('media reveal uses POST and safe Explorer arguments for commas and equals signs', { skip: process.platform !== 'win32' }, async (t) => {
+  const dir = await tempDir(t);
+  const target = join(dir, 'clip,=one.png');
+  await fs.promises.writeFile(target, 'image');
+  const { request } = await mount(t, [session('reveal', 1, [assistant(1, text('`' + target + '`'))])]);
+  const listed = (await json(request, '/session?id=reveal')).items[0];
+  const spawn = t.mock.method(cp, 'spawn', () => {
+    const child = new EventEmitter();
+    child.unref = () => {};
+    process.nextTick(() => child.emit('spawn'));
+    return child;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { spawn.mock.restore(); syncBuiltinESMExports(); });
+  assert.equal((await request(mediaAction('reveal', listed.id))).status, 405);
+  const response = await request(mediaAction('reveal', listed.id), undefined, 'POST');
+  assert.equal(response.status, 200);
+  const [executable, args] = spawn.mock.calls[0].arguments;
+  assert.equal(executable, 'explorer.exe');
+  assert.ok(args[0].startsWith('/select,file:///'));
+  assert.ok(args[0].includes('clip%2C%3Done.png'));
+});
+
+test('media removal rejects a replaced registered file without moving it', { skip: process.platform !== 'win32' }, async (t) => {
+  const target = file('replacement-check.png');
+  const { request } = await mount(t, [session('replacement', 1, [assistant(1, text(target))])]);
+  t.mock.method(fs.promises, 'stat', async () => ({ isFile: () => true, size: 12, dev: 1, ino: 2, mtimeMs: 3, ctimeMs: 4, birthtimeMs: 5 }));
+  const listed = (await json(request, '/session?id=replacement')).items[0];
+  t.mock.method(fs.promises, 'lstat', async () => ({ isFile: () => true, size: 12, dev: 1, ino: 99, mtimeMs: 3, ctimeMs: 4, birthtimeMs: 5 }));
+  const rename = t.mock.method(fs.promises, 'rename', () => { throw new Error('must not move a replaced file'); });
+  const response = await request(mediaAction('delete', listed.id), undefined, 'POST');
+  assert.equal(response.status, 409);
+  assert.deepEqual(JSON.parse(response.body), { error: 'media-changed' });
+  assert.equal(rename.mock.callCount(), 0);
+});
+
+test('media removal writes restore metadata before moving into a unique same-directory recovery folder', { skip: process.platform !== 'win32' }, async (t) => {
+  const target = file('recovery.png');
+  const { request } = await mount(t, [session('recovery', 1, [assistant(1, text(target))])]);
+  const fileStat = { isFile: () => true, size: 12, dev: 1, ino: 2, mtimeMs: 3, ctimeMs: 4, birthtimeMs: 5 };
+  t.mock.method(fs.promises, 'stat', async () => fileStat);
+  const listed = (await json(request, '/session?id=recovery')).items[0];
+  const steps = [];
+  t.mock.method(fs.promises, 'lstat', async (path) => path === listed.path ? fileStat : { isDirectory: () => true, isSymbolicLink: () => false });
+  t.mock.method(fs.promises, 'mkdir', async (...args) => { steps.push(['mkdir', ...args]); });
+  t.mock.method(fs.promises, 'writeFile', async (...args) => { steps.push(['manifest', ...args]); });
+  t.mock.method(fs.promises, 'rename', async (...args) => { steps.push(['move', ...args]); });
+  const unlink = t.mock.method(fs.promises, 'unlink', () => { throw new Error('permanent deletion forbidden'); });
+  const response = await request(mediaAction('delete', listed.id), undefined, 'POST');
+  assert.equal(response.status, 200);
+  assert.deepEqual(steps.map(([name]) => name), ['mkdir', 'mkdir', 'manifest', 'move']);
+  assert.ok(steps[1][1].includes('.dsh-find-trash'));
+  assert.match(steps[1][1], /[\\/][0-9a-f-]{36}$/);
+  const [operation, manifestPath, content, options] = steps[2];
+  assert.equal(operation, 'manifest');
+  assert.equal(manifestPath, join(steps[1][1], 'restore.json'));
+  assert.equal(options.flag, 'wx');
+  const manifest = JSON.parse(content);
+  assert.equal(manifest.originalPath, listed.path);
+  assert.equal(manifest.name, 'recovery.png');
+  assert.ok(Number.isFinite(Date.parse(manifest.movedAt)));
+  assert.deepEqual(steps[3], ['move', listed.path, JSON.parse(response.body).trashPath]);
+  assert.equal(unlink.mock.callCount(), 0);
+});
+
+test('recovery move failure keeps registration and never falls back to permanent deletion', { skip: process.platform !== 'win32' }, async (t) => {
+  const target = file('move-failed.png');
+  const { request } = await mount(t, [session('move-failed', 1, [assistant(1, text(target))])]);
+  const fileStat = { isFile: () => true, size: 12, dev: 1, ino: 2, mtimeMs: 3, ctimeMs: 4, birthtimeMs: 5 };
+  t.mock.method(fs.promises, 'stat', async () => fileStat);
+  const listed = (await json(request, '/session?id=move-failed')).items[0];
+  t.mock.method(fs.promises, 'lstat', async (path) => path === listed.path ? fileStat : { isDirectory: () => true, isSymbolicLink: () => false });
+  t.mock.method(fs.promises, 'mkdir', async () => {});
+  const metadata = t.mock.method(fs.promises, 'writeFile', async () => {});
+  const rename = t.mock.method(fs.promises, 'rename', async () => { throw Object.assign(new Error('access denied'), { code: 'EACCES' }); });
+  const unlink = t.mock.method(fs.promises, 'unlink', () => { throw new Error('permanent deletion forbidden'); });
+  const unlinkSync = t.mock.method(fs, 'unlinkSync', () => { throw new Error('permanent deletion forbidden'); });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const response = await request(mediaAction('delete', listed.id), undefined, 'POST');
+    assert.equal(response.status, 500);
+    assert.equal(JSON.parse(response.body).error, 'delete-failed');
+  }
+  assert.equal(metadata.mock.callCount(), 2);
+  assert.equal(rename.mock.callCount(), 2);
+  assert.notEqual(rename.mock.calls[0].arguments[1], rename.mock.calls[1].arguments[1]);
+  assert.equal(unlink.mock.callCount(), 0);
+  assert.equal(unlinkSync.mock.callCount(), 0);
+});
+
+test('media removal refuses source links, directories and redirected recovery folders', { skip: process.platform !== 'win32' }, async (t) => {
+  const target = file('protected-removal.png');
+  const { request } = await mount(t, [session('protected-removal', 1, [assistant(1, text(target))])]);
+  const fileStat = { isFile: () => true, size: 12, dev: 1, ino: 2, mtimeMs: 3, ctimeMs: 4, birthtimeMs: 5 };
+  t.mock.method(fs.promises, 'stat', async () => fileStat);
+  const listed = (await json(request, '/session?id=protected-removal')).items[0];
+  let safeSource = false;
+  const check = t.mock.method(fs.promises, 'lstat', async (path) => path === listed.path
+    ? safeSource ? fileStat : { isFile: () => false }
+    : { isDirectory: () => true, isSymbolicLink: () => true });
+  const mkdir = t.mock.method(fs.promises, 'mkdir', async () => {});
+  const rename = t.mock.method(fs.promises, 'rename', () => { throw new Error('unsafe target'); });
+  const metadata = t.mock.method(fs.promises, 'writeFile', () => { throw new Error('unsafe target'); });
+  assert.equal((await request(mediaAction('delete', listed.id), undefined, 'POST')).status, 409);
+  assert.equal(mkdir.mock.callCount(), 0);
+  safeSource = true;
+  assert.equal((await request(mediaAction('delete', listed.id), undefined, 'POST')).status, 500);
+  assert.equal(check.mock.callCount(), 3);
+  assert.equal(rename.mock.callCount(), 0);
+  assert.equal(metadata.mock.callCount(), 0);
 });

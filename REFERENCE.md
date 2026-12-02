@@ -12,15 +12,19 @@
 ### 文本搜索流程
 
 - 通过 `ctx.sessionQuery.listSessions()` 获取全部主会话（跳过 `origin === 'subagent'`）。
-- 逐会话调用 `filterEvents` 过滤包含关键词的 `user/message`、`assistant/message`、`tool/result` 事件，命中的会话再调用 `readSession` 读取原始事件，按 `reasoning`（思考链）与 `text`（对话文本）拆栏。
-- 同一个 `sessionQuery` 实例的搜索共享最多 8 路 `filterEvents` / `readSession` 并发；客户端断开时取消排队任务，已启动的读取须实际结束后再释放槽位，避免连续取消重搜叠加并发。
-- 仅对最终保留的会话读取标题快照，并按 `ctx.workspaceRegistry` 补齐工作区信息与归档状态（归档会话排在普通会话之后）。
+- 优先通过 `observeSession(id, { signal, projectionMode: 'none' })` 读取原始记录，在释放 observation 前提取命中；旧宿主回退到 `readSession`。直接匹配 `reasoning`（思考链）和 `text`（对话文本），不会因为宿主文字索引不含思考链而漏掉对话。
+- 大小写和连续空白统一匹配；摘要、高亮与定位均使用原文的 UTF-16 偏移，支持大小写转换后长度变化的 Unicode 字符。命中片段因连续空白而超过预算时，摘要只显示压缩空白后的命中词组，原消息定位不变。
+- 同一个 `sessionQuery` 实例的搜索共享最多 8 路读取并发；客户端断开或工具取消时停止排队任务，已启动的读取实际结束后再释放槽位。
+- 标题从同一份记录的最后一条 `session/title` 事件提取，避免再次读取对话。只有原始记录不可读时才使用 `filterEvents` 降级查询，并对最终保留的降级结果批量读取标题。
+- 按 `ctx.workspaceRegistry` 补齐工作区信息与归档状态；搜索与媒体使用相同排序规则，归档会话排在普通会话之后。
 
 ### 命令桥（`/find-text-ui`）
 
 命令在 Host 侧执行后写入内存队列，Client 侧通过 `GET /dsh-find/pending?since=<seq>` 长轮询（最长挂起 20 秒，丢弃超过 60 秒的旧请求）接收关键词并打开面板，全程不调用模型。
 
 ## HTTP 接口
+
+所有接口都通过宿主 `connection.requestRejection(req)` 检查登录状态和请求来源；缺少认证服务时返回 `503 authentication-unavailable`。不接受跨站请求。读取接口仅允许 GET，媒体原文件另支持 HEAD；修改设置、打开文件位置和移除媒体使用 POST。
 
 ### 健康检查与设置
 
@@ -82,18 +86,18 @@
 
 ### 媒体
 
-- `GET /dsh-find/media/tree`：列出工作区与对话目录，不扫描正文。
+- `GET /dsh-find/media/tree`：列出工作区与对话目录；标题快照可能读取对话日志，暂不提取媒体内容。客户端与文件页共用目录结果和在途请求，显式重新扫描时刷新。
 - `GET /dsh-find/media/session?id=<对话 ID>`：读取单个对话内的图片与视频。
 - `GET /dsh-find/media?total=400`：全量扫描媒体（`total` 上限 2000），供“一键展开”使用。
-- `GET /dsh-find/media/attachment?sha=<hex>` 与 `GET /dsh-find/media/file?path=<绝对路径>`：回传附件或本机媒体文件，校验 64 位 hex / 媒体扩展名白名单，支持单字节范围请求（`206` / `416`），不存在返回 404，超过 600 MB 返回 413。
+- `GET /dsh-find/media/attachment?sha=<hex>` 与 `GET /dsh-find/media/file?path=<绝对路径>`：仅回传已登记且未淘汰的附件或本机媒体文件，校验 64 位 hex / 媒体扩展名白名单，支持 HEAD 和单字节范围请求（`206` / `416`）；未知媒体或文件不存在返回 404，超过 600 MB 返回 413。
 - `GET /dsh-find/media/thumbnail?id=<媒体 ID>`：按需生成 PNG 缩略图，带并发、排队与缓存上限。
-- `GET /dsh-find/media/reveal?id=<媒体 ID>` / `POST /dsh-find/media/delete?id=<媒体 ID>`：打开文件所在位置或删除本机文件；对话内附件禁止删除（返回 403）。
+- `POST /dsh-find/media/reveal?id=<媒体 ID>` / `POST /dsh-find/media/delete?id=<媒体 ID>`：打开文件所在位置或将本机媒体移入同目录的 `.dsh-find-trash/<唯一编号>/`；恢复记录 `restore.json` 保存原路径和移动时间。移动失败不退回永久删除，对话内附件禁止移除（返回 403）。
 
 媒体 ID 登记最多保留 20,000 项，按最近访问或列出的顺序淘汰；淘汰后缩略图、定位和删除接口返回 `404 unknown-media`，重新扫描或重新读取对话可恢复登记。
 
 ### 文件
 
-- `GET /dsh-find/files/tree`：列出工作区和对话目录，不扫描正文。
+- `GET /dsh-find/files/tree`：与媒体目录相同的工作区和对话列表，保留作为兼容接口。
 - `GET /dsh-find/files/session?id=<对话 ID>`：读取单个对话的文件记录，返回 `{ items, truncated }`，每段对话最多返回 1000 项。
 - `POST /dsh-find/files/reveal?id=<文件 ID>`：仅在 Windows 宿主上打开文件所在目录；浏览器只传宿主下发的文件 ID，不传本地路径。
 
@@ -104,11 +108,20 @@
 - 搜索仅覆盖会话事件（用户消息、助手消息、工具结果），不含工具调用参数（`tool-call`）及压缩摘要之外的隐藏状态。
 - 文字级定位要求原内容与界面节点能够唯一对应；遇到多个同类内容块、工具结果或无法安全确认文本时，只定位消息框并提示。
 - 连续点击命中项只保留最后一次跳转；定位过程中手动滚动、切换对话、按导航键或重新打开面板会取消定位。
-- 媒体页只识别对话附件和文本中的本机 Windows 绝对路径，不列出远程 URL；同一个文件同时由用户和 AI 提及则归为“用户”。
+- 媒体页只识别对话附件和文本中的本机 Windows 绝对路径；支持单反斜杠、正斜杠、转义分隔符和带引号的含空格路径，不列出远程 URL；路径忽略大小写去重，同一个文件同时由用户和 AI 提及则归为“用户”。
 - 文件页只列出上传附件及明确创建、交付或工具产出的记录，仅在聊天文本中提及的路径不入列。
 - 已归档对话取消隐藏后可查看结果，但无法直接跳转，需先取消归档。
 
 ## 更新日志
+
+### 0.4.6
+
+- 修复思考链独有词漏搜、跨行词组漏搜及 Unicode 摘要/高亮偏移；正常搜索每个对话只读取一次，复用宿主 observation 与记录内标题。
+- 修复本机媒体反斜杠路径漏识别、大小写重复及含空格路径，限制预览为已登记媒体。
+- 为全部 HTTP 接口接入宿主认证与请求来源检查；打开文件位置改为 POST，媒体移除保留可恢复文件。
+- 修复同消息多个命中块的列表 key，共用图片页和文件页目录缓存，补充缩略图失败提示与键盘交互。
+- 修复长消息定位时正则表达式过大、目录刷新失败后文件页缺少重试入口，并为另存为增加流式写入。
+- 语言 JSON 仅保留插件元数据，界面文案统一由客户端词典维护。
 
 ### 0.4.5
 

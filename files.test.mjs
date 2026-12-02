@@ -21,6 +21,7 @@ function mount(events, attachments) {
   const reads = [];
   const header = { id: 'session', cwd: home, createdAt: 1 };
   const services = {
+    connection: { requestRejection: () => undefined },
     attachments,
     sessionQuery: {
       listSessions: async () => [{ header, live: false }],
@@ -39,6 +40,7 @@ function mount(events, attachments) {
   apply({ get: (key) => services[key], webServer: { register: (value) => { route = value; } } });
   const request = (path, method = 'GET', headers = {}) => new Promise((resolve) => {
     const res = new EventEmitter();
+    res.setHeader = () => {};
     res.writeHead = (status) => { res.statusCode = status; };
     res.end = (body) => resolve({ status: res.statusCode, body: JSON.parse(body) });
     route.handler({ url: '/dsh-find/files/' + path, method, headers }, res);

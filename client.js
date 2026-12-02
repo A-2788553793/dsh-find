@@ -79,7 +79,8 @@ window.__ModuleLoader__.load({
         mediaRefresh: '重新扫描',
         mediaHint: '点工作区/对话可展开收起 · 点缩略图放大 · Esc 关闭',
         mediaVideo: '视频',
-        mediaRefreshHint: '重新读取工作区与对话列表（不会读取对话内容）',
+        mediaThumbnailUnavailable: '缩略图不可用，点击查看原文件',
+        mediaRefreshHint: '重新读取工作区、对话列表与标题',
         mediaOutline: '{workspaces} 个工作区 · {sessions} 个对话 · 已加载 {loaded} 个媒体',
         mediaCollapseAll: '一键折叠',
         mediaCollapseAllHint: '收起所有工作区和对话，只留下目录（不重新读取）',
@@ -111,11 +112,11 @@ window.__ModuleLoader__.load({
         savedDownload: '已下载到默认下载目录：{name}',
         saveFailed: '另存为失败',
         menuReveal: '打开文件所在位置',
-        menuDelete: '删除',
-        menuDeleteConfirm: '确认删除',
-        deleteProtected: '作为附件的图片无法通过本插件删除',
-        deleteFailed: '删除失败',
-        deleted: '已删除 {name}',
+        menuDelete: '移到恢复目录',
+        menuDeleteConfirm: '确认移动',
+        deleteProtected: '作为对话附件保存的图片不能移走',
+        deleteFailed: '移动失败',
+        deleted: '已移到恢复目录：{path}',
         revealMissing: '文件已经不在原来的位置了',
         revealFailed: '打开失败',
         themeTitle: '窗口配色',
@@ -184,7 +185,8 @@ window.__ModuleLoader__.load({
         mediaRefresh: 'Rescan',
         mediaHint: 'Click a workspace or conversation to fold it · click a thumbnail to enlarge · Esc to close',
         mediaVideo: 'Video',
-        mediaRefreshHint: 'Re-read the workspace and conversation list (no conversation is read)',
+        mediaThumbnailUnavailable: 'Thumbnail unavailable; click to view the original',
+        mediaRefreshHint: 'Re-read the workspace and conversation list, including titles',
         mediaOutline: '{workspaces} workspaces · {sessions} conversations · {loaded} media loaded',
         mediaCollapseAll: 'Collapse all',
         mediaCollapseAllHint: 'Fold every workspace and conversation, leaving only the outline (nothing re-read)',
@@ -212,11 +214,11 @@ window.__ModuleLoader__.load({
         savedDownload: 'Downloaded to your default folder: {name}',
         saveFailed: 'Save failed',
         menuReveal: 'Open file location',
-        menuDelete: 'Delete',
-        menuDeleteConfirm: 'Confirm delete',
-        deleteProtected: 'This is a conversation attachment; deleting it would break that conversation permanently, so only the folder can be opened.',
-        deleteFailed: 'Delete failed',
-        deleted: 'Deleted {name}',
+        menuDelete: 'Move to recovery folder',
+        menuDeleteConfirm: 'Confirm move',
+        deleteProtected: 'This is a conversation attachment and cannot be moved; only its folder can be opened.',
+        deleteFailed: 'Move failed',
+        deleted: 'Moved to recovery folder: {path}',
         revealMissing: 'The file is no longer at that location',
         revealFailed: 'Could not open it',
         themeTitle: 'Panel theme',
@@ -284,7 +286,8 @@ window.__ModuleLoader__.load({
       '.dsh-find-row + .dsh-find-row{border-top:0.5px solid var(--dsw-alias-border-l1);}',
       '.dsh-find-session-head + .dsh-find-row{border-top:0.5px solid var(--dsw-alias-border-l1);}',
       '.dsh-find-row:hover{background:var(--dsw-alias-bg-layer-1);}',
-      '.dsh-find-snippet{margin:0;font-size:13px;line-height:1.62;white-space:pre-wrap;word-break:break-word;color:var(--dsw-alias-label-secondary);max-height:7.4em;overflow:hidden;}',
+      '.dsh-find-row:focus-visible,.dsh-find-tile:focus-visible,.dsh-find-ws-head:focus-visible,.dsh-find-session-row:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:-2px;}',
+      '.dsh-find-snippet{display:block;margin:0;font-size:13px;line-height:1.62;white-space:pre-wrap;word-break:break-word;color:var(--dsw-alias-label-secondary);max-height:7.4em;overflow:hidden;}',
       '.dsh-find-snippet mark{background:var(--dsw-alias-brand-primary);color:var(--dsw-alias-bg-base);border-radius:3px;padding:0 1px;}',
       '.dsh-find-speaker{display:inline-block;margin:0 0 4px;font-size:11px;line-height:1.3;padding:1px 6px;border-radius:4px;border:0.5px solid transparent;font-weight:600;letter-spacing:.01em;white-space:nowrap;}',
       '.dsh-find-speaker[data-speaker="user"]{background:color-mix(in srgb,#3b82f6 16%,var(--dsw-alias-bg-layer-2));border-color:color-mix(in srgb,#3b82f6 55%,transparent);color:color-mix(in srgb,#3b82f6 42%,var(--dsw-alias-label-primary));}',
@@ -309,11 +312,13 @@ window.__ModuleLoader__.load({
       '.dsh-find-media-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(124px,1fr));gap:8px;padding:10px 12px 12px;}',
       '.dsh-find-media-grid[data-windowed]{box-sizing:border-box;align-content:start;}',
       '.dsh-find-media-grid[data-windowed]>.dsh-find-tile{box-sizing:border-box;aspect-ratio:auto;overflow-anchor:none;}',
-      '.dsh-find-tile{position:relative;display:block;aspect-ratio:4/3;border-radius:9px;overflow:hidden;background:var(--dsw-alias-bg-layer-2);border:0.5px solid var(--dsw-alias-border-l1);cursor:pointer;transition:transform .12s ease,box-shadow .12s ease;}',
+      '.dsh-find-tile{position:relative;display:block;min-width:0;padding:0;font:inherit;aspect-ratio:4/3;border-radius:9px;overflow:hidden;background:var(--dsw-alias-bg-layer-2);border:0.5px solid var(--dsw-alias-border-l1);cursor:pointer;transition:transform .12s ease,box-shadow .12s ease;}',
       '.dsh-find-tile:hover{transform:translateY(-1px);box-shadow:0 3px 10px rgba(0,0,0,.14);}',
       '.dsh-find-tile[data-archived="true"]{opacity:.7;}',
       '.dsh-find-thumb{width:100%;height:100%;object-fit:cover;display:block;background:var(--dsw-alias-bg-layer-2);}',
       '.dsh-find-image-thumb:not([data-ready]){visibility:hidden;}',
+      '.dsh-find-thumbnail-unavailable{position:absolute;inset:28px 8px;display:flex;align-items:center;justify-content:center;font-size:11.5px;line-height:1.4;text-align:center;color:var(--dsw-alias-label-secondary);pointer-events:none;}',
+      '.dsh-find-image-thumb:not([data-failed])+.dsh-find-thumbnail-unavailable{display:none;}',
       '.dsh-find-tile-badge{position:absolute;top:6px;left:6px;font-size:10.5px;font-weight:600;line-height:1.5;padding:0 6px;border-radius:999px;border:0.5px solid transparent;background:rgba(255,255,255,.86);color:#1f2328;}',
       '.dsh-find-tile-badge[data-speaker="user"]{border-color:rgba(59,130,246,.45);color:#2563eb;}',
       '.dsh-find-tile-badge[data-speaker="assistant"]{border-color:rgba(13,159,116,.45);color:#0d9f74;}',
@@ -892,7 +897,7 @@ window.__ModuleLoader__.load({
       if (tab !== 'text' && tab !== 'media' && tab !== 'files') return;
       setStore({ tab, preview: null, menu: null });
       if (tab === 'media' && store.mediaTree === null) void loadMediaTree();
-      if (tab === 'files' && filesScan === null) void rescanFiles();
+      if (tab === 'files' && filesScan === null) void rescanFiles({ refresh: false });
     }
 
     function toggleMediaSpeaker(key) {
@@ -902,6 +907,7 @@ window.__ModuleLoader__.load({
     }
 
     let mediaTreeRequest = null;
+    let sessionTreeRevision = 0;
     let mediaBatch = null;
     const mediaSessionRequests = new Map();
 
@@ -923,19 +929,27 @@ window.__ModuleLoader__.load({
       request.promise = fetchMediaJson('/media/tree', request.controller.signal)
         .then((tree) => {
           if (mediaTreeRequest !== request) return null;
-          setStore({ mediaTree: tree, mediaTreeLoading: false, mediaTreeError: '' });
+          if (!Array.isArray(tree?.workspaces) || !tree.workspaces.every((workspace) =>
+            workspace && Array.isArray(workspace.sessions) && workspace.sessions.every((session) =>
+              session && typeof session.sessionId === 'string' && session.sessionId !== '',
+            ),
+          )) throw new Error('Invalid session tree');
+          setStore({ mediaTree: tree, mediaTreeLoading: false, mediaTreeError: '',
+            files: filesScan !== null ? { ...store.files, tree, loading: false, error: false } : store.files });
           return tree;
         })
         .catch((err) => {
           if (mediaTreeRequest === request) {
-            setStore({ mediaTree: null, mediaTreeLoading: false, mediaTreeError: err instanceof Error ? err.message : String(err) });
+            setStore({ mediaTree: null, mediaTreeLoading: false, mediaTreeError: err instanceof Error ? err.message : String(err),
+              files: filesScan !== null ? { ...store.files, tree: null, loading: false, error: true } : store.files });
           }
           return null;
         })
         .finally(() => {
           if (mediaTreeRequest === request) mediaTreeRequest = null;
         });
-      setStore({ mediaTreeLoading: true, mediaTreeError: '' });
+      setStore({ mediaTreeLoading: true, mediaTreeError: '',
+        files: filesScan !== null ? { ...store.files, loading: true, error: false } : store.files });
       return request.promise;
     }
 
@@ -945,11 +959,18 @@ window.__ModuleLoader__.load({
       previous?.controller.abort();
     }
 
-    function refreshMedia() {
-      cancelMediaBatch();
+    function invalidateSessionTree() {
+      sessionTreeRevision += 1;
       const previous = mediaTreeRequest;
       mediaTreeRequest = null;
       previous?.controller.abort();
+      setStore({ mediaTree: null, mediaTreeLoading: false, mediaTreeError: '',
+        files: { ...store.files, tree: null } });
+    }
+
+    function refreshMedia() {
+      cancelMediaBatch();
+      invalidateSessionTree();
       const requests = [...mediaSessionRequests.values()];
       mediaSessionRequests.clear();
       for (const request of requests) request.controller.abort();
@@ -1006,9 +1027,12 @@ window.__ModuleLoader__.load({
       setStore({ menu: Object.assign({}, menu, patch) });
     }
 
+    let noticeTimer = null;
     function flashNotice(text) {
+      if (noticeTimer !== null) clearTimeout(noticeTimer);
       setStore({ notice: text });
-      window.setTimeout(() => {
+      noticeTimer = window.setTimeout(() => {
+        noticeTimer = null;
         if (store.notice === text) setStore({ notice: '' });
       }, 6000);
     }
@@ -1030,6 +1054,7 @@ window.__ModuleLoader__.load({
       const tr = makeT();
       try {
         const response = await fetch(ROUTE + '/media/reveal?id=' + encodeURIComponent(item.id), {
+          method: 'POST',
           headers: { accept: 'application/json' },
         });
         if (!response.ok) {
@@ -1059,7 +1084,7 @@ window.__ModuleLoader__.load({
         }
         closeMediaMenu();
         dropMedia(item);
-        flashNotice(tr('deleted', { name: item.name }));
+        flashNotice(tr('deleted', { path: payload.trashPath || item.name }));
       } catch (err) {
         patchMenu({ error: tr('deleteFailed') });
       }
@@ -1100,12 +1125,20 @@ window.__ModuleLoader__.load({
       try {
         const response = await fetch(item.url);
         if (!response.ok) throw new Error('HTTP ' + response.status);
-        const blob = await response.blob();
         if (handle !== null) {
           const writable = await handle.createWritable();
-          await writable.write(blob);
-          await writable.close();
+          try {
+            if (typeof response.body?.pipeTo === 'function') await response.body.pipeTo(writable);
+            else {
+              await writable.write(await response.blob());
+              await writable.close();
+            }
+          } catch (error) {
+            try { await writable.abort?.(error); } catch {}
+            throw error;
+          }
         } else {
+          const blob = await response.blob();
           const objectUrl = URL.createObjectURL(blob);
           const anchor = document.createElement('a');
           anchor.href = objectUrl;
@@ -1253,7 +1286,7 @@ window.__ModuleLoader__.load({
       return files.hideArchived ? workspace.sessions.filter((session) => session.archived !== true) : workspace.sessions;
     }
 
-    async function rescanFiles() {
+    async function rescanFiles({ refresh = true } = {}) {
       if (filesScan !== null) {
         const previous = filesScan;
         filesScan = null;
@@ -1265,21 +1298,20 @@ window.__ModuleLoader__.load({
         changes: new Map(), publishTimer: null,
       };
       filesScan = scan;
+      if (refresh) invalidateSessionTree();
       setFiles({
         tree: null, loading: true, error: false, expanding: false,
         workspacesOpen: new Set(), sessionsOpen: new Set(), sessions: new Map(), reveals: new Map(),
       });
       try {
-        const response = await fetch(ROUTE + '/files/tree', {
-          headers: { accept: 'application/json' }, cache: 'no-store', signal: scan.controller.signal,
-        });
-        if (!response.ok) throw new Error('HTTP ' + response.status);
-        const tree = await response.json();
-        if (!Array.isArray(tree.workspaces) || !tree.workspaces.every((workspace) =>
-          workspace && Array.isArray(workspace.sessions) && workspace.sessions.every((session) =>
-            session && typeof session.sessionId === 'string' && session.sessionId !== '',
-          ),
-        )) throw new Error('Invalid file tree');
+        let tree;
+        let revision;
+        do {
+          revision = sessionTreeRevision;
+          tree = await loadMediaTree();
+          if (scan !== filesScan) return;
+        } while (revision !== sessionTreeRevision);
+        if (tree === null) throw new Error('File tree unavailable');
         if (scan === filesScan) setFiles({ tree, loading: false });
       } catch (err) {
         if (scan === filesScan) setFiles({ loading: false, error: true });
@@ -1458,7 +1490,7 @@ window.__ModuleLoader__.load({
       const controller = new AbortController();
       let since = 0;
       let stopped = false;
-      const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      const sleep = (ms) => jumpDelay(controller.signal, ms);
 
       const loop = async () => {
         while (!stopped) {
@@ -1588,22 +1620,41 @@ window.__ModuleLoader__.load({
       return { cards, flat: hits.length };
     }
 
+    function textMatches(text, query) {
+      const needle = query.toLowerCase().trim();
+      if (needle.length === 0) return [];
+      const pattern = new RegExp(needle.split(/\s+/u).map((part) => part.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')).join('\\s+'), 'gu');
+      const folded = text.toLowerCase();
+      let originalAt, originalEndAt;
+      if (folded.length !== text.length) {
+        originalAt = [];
+        originalEndAt = [];
+        let offset = 0;
+        for (const point of text) {
+          for (let index = 0; index < point.toLowerCase().length; index++) {
+            originalAt.push(offset);
+            originalEndAt.push(offset + point.length);
+          }
+          offset += point.length;
+        }
+      }
+      return Array.from(folded.matchAll(pattern), (match) => ({
+        start: originalAt ? originalAt[match.index] : match.index,
+        end: originalEndAt ? originalEndAt[match.index + match[0].length - 1] : match.index + match[0].length,
+      }));
+    }
+
     function Highlighted(props) {
       const text = String(props.text || '');
       const query = String(props.query || '');
       if (query.length === 0) return h('span', null, text);
-      const lower = text.toLowerCase();
-      const needle = query.toLowerCase();
       const parts = [];
       let from = 0;
-      let guard = 0;
-      for (;;) {
-        const at = lower.indexOf(needle, from);
-        if (at < 0 || guard > 40) break;
-        if (at > from) parts.push(text.slice(from, at));
-        parts.push(h('mark', { key: 'm' + at }, text.slice(at, at + query.length)));
-        from = at + query.length;
-        guard += 1;
+      for (const { start, end } of textMatches(text, query).slice(0, 41)) {
+        if (start < from) continue;
+        if (start > from) parts.push(text.slice(from, start));
+        parts.push(h('mark', { key: 'm' + start }, text.slice(start, end)));
+        from = end;
       }
       if (from < text.length) parts.push(text.slice(from));
       return h('span', null, ...parts);
@@ -2050,6 +2101,7 @@ window.__ModuleLoader__.load({
           } else {
             job.done = true;
             job.observer?.unobserve(job.node);
+            if (job.objectUrl === null) job.node.setAttribute('data-failed', '');
           }
         }
         scheduleImageThumbnails();
@@ -2113,14 +2165,23 @@ window.__ModuleLoader__.load({
         let stop;
         return (node) => {
           stop?.();
-          if (node !== null) node.removeAttribute('data-ready');
+          if (node !== null) {
+            node.removeAttribute('data-ready');
+            node.removeAttribute('data-failed');
+          }
           stop = node === null ? undefined : watchImageThumbnail(node, ROUTE + '/media/thumbnail?id=' + encodeURIComponent(id));
         };
       }, [id]);
       return h('img', {
         className: 'dsh-find-thumb dsh-find-image-thumb', ref, alt: name, decoding: 'async',
-        onLoad: (event) => event.currentTarget.setAttribute('data-ready', ''),
-        onError: (event) => event.currentTarget.removeAttribute('data-ready'),
+        onLoad: (event) => {
+          event.currentTarget.removeAttribute('data-failed');
+          event.currentTarget.setAttribute('data-ready', '');
+        },
+        onError: (event) => {
+          event.currentTarget.removeAttribute('data-ready');
+          event.currentTarget.setAttribute('data-failed', '');
+        },
       });
     }
 
@@ -2339,11 +2400,11 @@ window.__ModuleLoader__.load({
               const tail = hit.clippedEnd ? h('span', { className: 'dsh-find-ellipsis', key: 'ce' }, '…') : null;
               inner.push(
                 h(
-                  'div',
+                  'button',
                   {
-                    key: 'h:' + channel + ':' + session.sessionId + ':' + hit.seq,
+                    key: 'h:' + channel + ':' + session.sessionId + ':' + hit.seq + ':' + (hit.location?.contentIndex ?? 'document'),
+                    type: 'button',
                     className: 'dsh-find-row',
-                    role: 'option',
                     'data-archived': hit.archived === true ? 'true' : 'false',
                     onClick: () => jumpToHit(hit),
                   },
@@ -2355,7 +2416,7 @@ window.__ModuleLoader__.load({
                       )
                     : null,
                   h(
-                    'p',
+                    'span',
                     { className: 'dsh-find-snippet' },
                     head,
                     h(Highlighted, { text: snippet, query: state.searched }),
@@ -2554,9 +2615,10 @@ window.__ModuleLoader__.load({
 
       const renderTile = (item) =>
         h(
-          'div',
+          'button',
           {
             key: item.id,
+            type: 'button',
             className: 'dsh-find-tile',
             title: item.name,
             'data-archived': item.archived === true ? 'true' : 'false',
@@ -2566,6 +2628,8 @@ window.__ModuleLoader__.load({
           item.kind === 'video'
             ? h(VideoThumbnail, { url: item.url })
             : h(ImageThumbnail, { id: item.id, name: item.name }),
+          item.kind === 'image'
+            ? h('span', { className: 'dsh-find-thumbnail-unavailable' }, t('mediaThumbnailUnavailable')) : null,
           h(
             'span',
             { className: 'dsh-find-tile-badge', 'data-speaker': mediaSpeakerOf(item) },
@@ -2602,9 +2666,10 @@ window.__ModuleLoader__.load({
           'div',
           { key: 's:' + session.sessionId, className: 'dsh-find-session-block' },
           h(
-            'div',
+            'button',
             {
-              className: 'dsh-find-session-row',
+              type: 'button', className: 'dsh-find-session-row dsh-find-files-branch',
+              'aria-expanded': foldable && open,
               'data-open': foldable && open ? 'true' : 'false',
               onClick: () => toggleSessionMedia(session.sessionId),
               title: session.cwd || session.sessionId,
@@ -2672,9 +2737,10 @@ window.__ModuleLoader__.load({
               'div',
               { key: 'mc:' + key, className: 'dsh-find-card' },
               h(
-                'div',
+                'button',
                 {
-                  className: 'dsh-find-card-head dsh-find-ws-head',
+                  type: 'button', className: 'dsh-find-card-head dsh-find-ws-head dsh-find-files-branch',
+                  'aria-expanded': isOpen,
                   'data-open': isOpen ? 'true' : 'false',
                   title: workspace.workspacePath || workspace.workspaceTitle,
                   onClick: () => toggleWorkspace(workspace),
@@ -2878,7 +2944,8 @@ window.__ModuleLoader__.load({
           dismissPaletteLayer();
           return;
         }
-        if (event.key === 'Enter' && tab === 'text') {
+        if (event.key === 'Enter' && tab === 'text' && event.target === inputRef.current &&
+            !event.isComposing && !event.nativeEvent?.isComposing && event.keyCode !== 229) {
           event.preventDefault();
           event.stopPropagation();
           submitSearch();
@@ -3069,29 +3136,12 @@ window.__ModuleLoader__.load({
         spans.push({ node, segment, start: text.length, end: text.length + value.length });
         text += value;
       }
-      // Markdown can split one query across inline text nodes. Source context
-      // disambiguates repeated words/blocks; no global-document fallback.
-      const needle = query.toLowerCase(), lower = text.toLowerCase();
-      // Lowercasing can expand a code point (İ -> i + combining dot).
-      // Preserve a folded-to-original UTF-16 map before selecting a DOM span.
-      const originalAt = [], originalEndAt = [];
-      let original = 0;
-      for (const point of text) {
-        for (let n = 0; n < point.toLowerCase().length; n++) {
-          originalAt.push(original); originalEndAt.push(original + point.length);
-        }
-        original += point.length;
-      }
-      const candidates = [];
-      let from = 0, index;
-      while ((index = lower.indexOf(needle, from)) >= 0) {
-        const span = spans.find(item => item.end > originalAt[index]);
-        if (span) candidates.push({ element: span.node.parentElement, index });
-        from = index + Math.max(1, needle.length);
-      }
+      const candidates = textMatches(text, query).flatMap((match) => {
+        const span = spans.find(item => item.end > match.start);
+        return span ? [{ ...match, element: span.node.parentElement }] : [];
+      });
       const landingFor = candidate => {
-        const start = originalAt[candidate.index];
-        const end = originalEndAt[candidate.index + needle.length - 1];
+        const { start, end } = candidate;
         const first = spans.find(item => item.end > start);
         const last = spans.find(item => item.start < end && item.end >= end);
         if (!first || !last) return null;
@@ -3105,32 +3155,29 @@ window.__ModuleLoader__.load({
         } catch (_) { range = null; }
         return { element: candidate.element, range };
       };
-      // A unique word in the group may belong to a different content block.
-      // Require the complete source block when available; otherwise only rank
-      // genuinely repeated candidates with source context below.
+      const sourceMatches = typeof sourceText === 'string' ? textMatches(sourceText, query) : [];
+      const sourceIndex = sourceMatches.findIndex((match) => match.start === offset);
+      const normalize = (value) => value.toLowerCase().replace(/\s+/gu, ' ');
       if (typeof sourceText === 'string' && Number.isInteger(offset)) {
-        const block = sourceText.toLowerCase();
-        const start = lower.indexOf(block);
-        if (start >= 0 && lower.indexOf(block, start + 1) < 0) {
-          const expected = start + sourceText.slice(0, offset).toLowerCase().length;
-          const exact = candidates.find(candidate => candidate.index === expected);
-          if (exact) return landingFor(exact);
+        const normalizedText = normalize(text);
+        const normalizedSource = normalize(sourceText).trim();
+        const blockStart = normalizedSource ? normalizedText.indexOf(normalizedSource) : -1;
+        if (blockStart >= 0 && normalizedText.indexOf(normalizedSource, blockStart + 1) < 0 && sourceIndex >= 0) {
+          const normalizedMatches = textMatches(normalizedText, query);
+          const blockEnd = blockStart + normalizedSource.length;
+          const blockCandidates = candidates.filter((candidate, index) =>
+            normalizedMatches[index]?.start >= blockStart && normalizedMatches[index]?.end <= blockEnd);
+          if (blockCandidates.length === sourceMatches.length) return landingFor(blockCandidates[sourceIndex]);
         }
       }
       if (candidates.length === 1) return null;
-      if (!candidates.length || typeof sourceText !== 'string' || !Number.isInteger(offset)) return null;
-      const before = sourceText.slice(Math.max(0, offset - 60), offset).toLowerCase();
-      // Find the source match's actual length, not query.length: its original
-      // case may occupy a different number of UTF-16 units after folding.
-      let matchEnd = offset, foldedLength = 0;
-      for (const point of sourceText.slice(offset)) {
-        if (foldedLength >= needle.length) break;
-        matchEnd += point.length; foldedLength += point.toLowerCase().length;
-      }
-      const after = sourceText.slice(matchEnd, matchEnd + 60).toLowerCase();
+      if (!candidates.length || sourceIndex < 0) return null;
+      const before = normalize(sourceText.slice(Math.max(0, offset - 60), offset));
+      const matchEnd = sourceMatches[sourceIndex].end;
+      const after = normalize(sourceText.slice(matchEnd, matchEnd + 60));
       const scored = candidates.map(candidate => {
         let score = 0;
-        const left = lower.slice(0, candidate.index), right = lower.slice(candidate.index + needle.length);
+        const left = normalize(text.slice(0, candidate.start)), right = normalize(text.slice(candidate.end));
         for (let n = 1; n <= before.length && left.endsWith(before.slice(-n)); n++) score++;
         for (let n = 1; n <= after.length && right.startsWith(after.slice(0, n)); n++) score++;
         return { ...candidate, score };
@@ -3399,6 +3446,22 @@ window.__ModuleLoader__.load({
         cancelJump();
         if (flashCleanup) flashCleanup();
       }, 'dsh-find: jump lifecycle');
+      ctx.effect(() => () => {
+        cancelSearch();
+        cancelMediaBatch();
+        const treeRequest = mediaTreeRequest;
+        mediaTreeRequest = null;
+        treeRequest?.controller.abort();
+        const mediaRequests = [...mediaSessionRequests.values()];
+        mediaSessionRequests.clear();
+        for (const request of mediaRequests) request.controller.abort();
+        const scan = filesScan;
+        filesScan = null;
+        scan?.controller.abort();
+        if (scan && scan.publishTimer !== null) clearTimeout(scan.publishTimer);
+        if (noticeTimer !== null) clearTimeout(noticeTimer);
+        noticeTimer = null;
+      }, 'dsh-find: request lifecycle');
 
       const locale = safeService('locale');
       if (locale && typeof locale.register === 'function') {

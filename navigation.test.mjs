@@ -106,6 +106,23 @@ test('precise text is highlighted for exactly three seconds after the palette cl
   h.dispose(); assert.equal(h.styles.length, 0);
 });
 
+test('a long source block remains exactly navigable without becoming a regular expression', async () => {
+  const h = harness();
+  const text = 'before '.repeat(10000) + 'needle' + ' after'.repeat(10000);
+  const f = fixture(h, { text });
+  const work = h.jumpToHit(f.hit);
+  await h.flush();
+  await h.advance(160);
+  await h.advance(160);
+  await work;
+  const highlight = h.highlights.get('dsh-find-hit');
+  assert.ok(highlight);
+  assert.equal(highlight.range.startOffset, text.indexOf('needle'));
+  assert.equal(highlight.range.endOffset, text.indexOf('needle') + 'needle'.length);
+  assert.equal(h.getStore().jumpNotice, '');
+  h.dispose();
+});
+
 test('a new jump clears the previous highlight before its next load finishes', async () => {
   const h = harness(), a = fixture(h, { session: 'a' }), b = fixture(h, { session: 'b' });
   const first = h.jumpToHit(a.hit); await h.flush(); await h.advance(160); await h.advance(160); await first;
@@ -251,6 +268,34 @@ test('Unicode lowercase expansion selects the original text node', () => {
   const text = 'İ'.repeat(7) + 'needle' + 'tail';
   a.texts = [{ nodeValue: 'İ'.repeat(7), parentElement: prefix }, { nodeValue: 'needle', parentElement: match }, { nodeValue: 'tail', parentElement: tail }];
   assert.equal(h.textLanding(a, 'needle', text, 7).element, match);
+});
+
+test('whitespace-flexible queries preserve original UTF-16 endpoints across text nodes', () => {
+  const h = harness(), anchor = element();
+  const first = { nodeValue: '😀İ\n', parentElement: anchor };
+  const second = { nodeValue: '\tTAIL suffix', parentElement: anchor };
+  anchor.texts = [first, second];
+  const landing = h.textLanding(anchor, 'i\u0307 tail', '😀İ TAIL suffix', 2);
+  assert.equal(landing.range.startContainer, first);
+  assert.equal(landing.range.startOffset, 2);
+  assert.equal(landing.range.endContainer, second);
+  assert.equal(landing.range.endOffset, 5);
+  h.dispose();
+});
+
+test('source context matches normalized whitespace and escapes query metacharacters', () => {
+  const h = harness(), anchor = element();
+  const first = element({}, anchor), second = element({}, anchor);
+  anchor.texts = [
+    { nodeValue: 'first a.b [x] tail ', parentElement: first },
+    { nodeValue: 'second\na.b\t[x] suffix', parentElement: second },
+  ];
+  const landing = h.textLanding(anchor, 'a.b [x]', 'second a.b [x] suffix', 7);
+  assert.equal(landing.element, second);
+  assert.equal(landing.range.startOffset, 7);
+  assert.equal(landing.range.endOffset, 14);
+  assert.equal(h.textLanding(anchor, 'a.b [x]', 'unrelated a.b [x] story', 10), null);
+  h.dispose();
 });
 
 test('a unique word in the wrong content block is not an exact landing', () => {

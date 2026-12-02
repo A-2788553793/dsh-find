@@ -14,10 +14,10 @@
  */
 
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
-import { delimiter, dirname, extname, isAbsolute, join, posix, win32 } from 'node:path';
+import { basename, delimiter, dirname, extname, isAbsolute, join, posix, win32 } from 'node:path';
 import { pipeline } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 
@@ -46,16 +46,36 @@ function clampInt(raw, fallback, min, max) {
   return Math.min(max, Math.max(min, parsed));
 }
 
-function countOccurrences(haystack, needle) {
-  if (needle.length === 0) return 0;
-  let count = 0;
-  let from = 0;
-  for (;;) {
-    const at = haystack.indexOf(needle, from);
-    if (at < 0) return count;
-    count += 1;
-    from = at + needle.length;
-  }
+function textMatcher(query) {
+  const pattern = new RegExp(query.trim().toLowerCase().split(/\s+/u)
+    .map((part) => part.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')).join('\\s+'), 'gu');
+  return (text) => {
+    const folded = text.toLowerCase();
+    let first = null;
+    let occurrences = 0;
+    for (const match of folded.matchAll(pattern)) {
+      first ??= { start: match.index, end: match.index + match[0].length };
+      occurrences += 1;
+    }
+    if (first === null) return null;
+    const result = { ...first, occurrences };
+    if (folded.length === text.length) return result;
+    let original = 0;
+    let lowered = 0;
+    for (const character of text) {
+      lowered += character.toLowerCase().length;
+      if (first.start >= 0 && lowered > first.start) {
+        result.start = original;
+        first.start = -1;
+      }
+      if (lowered >= first.end) {
+        result.end = original + character.length;
+        break;
+      }
+      original += character.length;
+    }
+    return result;
+  };
 }
 
 function paragraphBounds(text, index) {
@@ -68,18 +88,29 @@ function paragraphBounds(text, index) {
  * Cut the paragraph that contains the match. A paragraph that exceeds
  * `maxChars` keeps a window centred on the match, aligned to line breaks.
  */
-function buildSnippet(text, query, maxChars) {
-  const haystack = text.toLowerCase();
-  const needle = query.toLowerCase();
-  const index = haystack.indexOf(needle);
-  if (index < 0) return null;
+function buildSnippet(text, matches, maxChars) {
+  const match = matches(text);
+  if (match === null) return null;
+  const { start: index, end: matchEnd, occurrences } = match;
+  if (matchEnd - index > maxChars) {
+    return {
+      snippet: text.slice(index, matchEnd).replace(/\s+/gu, ' '),
+      offset: 0,
+      clippedStart: index > 0,
+      clippedEnd: matchEnd < text.length,
+      occurrences,
+      matchOffset: index,
+    };
+  }
 
   let [start, end] = paragraphBounds(text, index);
+  end = Math.max(end, matchEnd);
   if (end - start > maxChars) {
-    const half = Math.max(0, Math.floor((maxChars - query.length) / 2));
+    const half = Math.max(0, Math.floor((maxChars - (matchEnd - index)) / 2));
     start = Math.max(0, index - half);
     end = Math.min(text.length, start + maxChars);
     start = Math.max(0, end - maxChars);
+    start = Math.min(start, index);
     const lineStart = text.lastIndexOf('\n', index);
     if (lineStart >= start && lineStart < index) start = lineStart + 1;
     const lineEnd = text.indexOf('\n', Math.min(text.length, end));
@@ -91,7 +122,8 @@ function buildSnippet(text, query, maxChars) {
     offset: index - start,
     clippedStart: start > 0,
     clippedEnd: end < text.length,
-    occurrences: countOccurrences(haystack, needle),
+    occurrences,
+    matchOffset: index,
   };
 }
 
@@ -110,8 +142,6 @@ async function mapLimit(items, limit, run, signal) {
   return results;
 }
 
-/* Search calls have no service-level cancellation argument. Share their budget
-   across requests using the same service, including calls whose client left. */
 const searchPools = new WeakMap();
 
 function pumpSearch(pool) {
@@ -330,25 +360,9 @@ function speakerOf(eventType, data) {
   return null;
 }
 
-/** First case-insensitive match, measured in UTF-16 units of the original text. */
-function matchOffset(text, query) {
-  const folded = text.toLowerCase();
-  const index = folded.indexOf(query.toLowerCase());
-  if (folded.length === text.length) return index;
-  // Unicode lowercasing can expand a character (for example U+0130).
-  let original = 0;
-  let lowered = 0;
-  for (const character of text) {
-    lowered += character.toLowerCase().length;
-    if (lowered > index) return original;
-    original += character.length;
-  }
-  return original;
-}
-
 /** Only copy identities actually carried by this event/message; seq is not a UI key. */
-function hitLocation(event, block, query) {
-  const location = { contentIndex: block.contentIndex, matchOffset: matchOffset(block.text, query) };
+function hitLocation(event, block, matchOffset) {
+  const location = { contentIndex: block.contentIndex, matchOffset };
   const message = block.message;
   if (typeof message.id === 'string' && message.id.length > 0) location.messageId = message.id;
   if (event.type === 'assistant/message' || event.type === 'tool/result') {
@@ -366,43 +380,49 @@ function hitLocation(event, block, query) {
 
 /* ----------------------------------------------------------------- search */
 
-async function runSearch(ctx, query, options, signal) {
-  const sessionQuery = ctx.get('sessionQuery');
-  const registry = ctx.get('workspaceRegistry');
-  if (sessionQuery === undefined || sessionQuery === null) {
-    throw new Error('sessionQuery service is unavailable');
+function searchSessionEvents(record, events, matches, options) {
+  const seen = new Set();
+  const hits = [];
+  const perChannel = { thinking: 0, conversation: 0 };
+  for (const event of events) {
+    if (hits.length >= options.maxEvents) break;
+    if (event === null || typeof event !== 'object' || !SEARCHABLE_EVENT_TYPES.includes(event.type)) continue;
+    const key = `${event.seq}:${event.type}`;
+    if (seen.has(key)) continue;
+    for (const block of extractBlocks(event)) {
+      if (perChannel[block.channel] >= options.perSession) continue;
+      const snippet = buildSnippet(block.text, matches, options.maxChars);
+      if (snippet === null) continue;
+      const { matchOffset, ...built } = snippet;
+      seen.add(key);
+      perChannel[block.channel] += 1;
+      hits.push({
+        seq: event.seq,
+        type: event.type,
+        role: block.role,
+        speaker: speakerOf(event.type, event.data),
+        channel: block.channel,
+        location: hitLocation(event, block, matchOffset),
+        ...built,
+      });
+    }
+    if (perChannel.thinking >= options.perSession && perChannel.conversation >= options.perSession) break;
   }
+  if (hits.length === 0) return null;
+  let title = null;
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    if (events[index]?.type !== 'session/title') continue;
+    if (typeof events[index].data?.title === 'string') title = events[index].data.title;
+    break;
+  }
+  return { record, hits, title };
+}
 
+async function runSearch(ctx, query, options, signal) {
+  const lookup = sessionLookup(ctx);
+  const { sessionQuery, workspaceByPath, archivedIds } = lookup;
   const startedAt = Date.now();
-
-  const workspaces = (() => {
-    try {
-      return registry === undefined || registry === null ? [] : registry.list();
-    } catch (err) {
-      return [];
-    }
-  })();
-
-  const workspaceByPath = new Map();
-  const workspaceOrder = new Map();
-  workspaces.forEach((workspace, index) => {
-    const key = normalizePath(workspace.path);
-    if (key.length > 0) workspaceByPath.set(key, workspace);
-    workspaceOrder.set(workspace.id, index);
-  });
-
-  /* The registry keeps the archive set globally. Archived conversations stay
-     searchable, but the UI cannot open them, so mark every hit and sort those
-     conversations to the very end. */
-  const archivedIds = (() => {
-    try {
-      const ids = registry?.archivedSessionIds;
-      if (ids === undefined || ids === null) return new Set();
-      return new Set(Array.from(ids, (id) => String(id)));
-    } catch (err) {
-      return new Set();
-    }
-  })();
+  const matches = textMatcher(query);
 
   signal?.throwIfAborted();
   const records = await sessionQuery.listSessions(signal);
@@ -420,32 +440,41 @@ async function runSearch(ctx, query, options, signal) {
   ];
 
   const scanned = await mapLimit(targets, options.concurrency, async (record) => {
-    let documents;
+    let needsFallback = false;
     try {
-      documents = await searchCall(sessionQuery, () => sessionQuery.filterEvents(record.header.id, filters), signal);
+      const entry = await searchCall(sessionQuery, async () => {
+        let observation;
+        try {
+          const snapshot = typeof sessionQuery.observeSession === 'function'
+            ? (observation = await sessionQuery.observeSession(record.header.id, { signal, projectionMode: 'none' }))
+            : await sessionQuery.readSession(record.header.id);
+          signal?.throwIfAborted();
+          const events = Array.isArray(snapshot?.events) ? snapshot.events : [];
+          needsFallback = events.length === 0;
+          return searchSessionEvents(record, events, matches, options);
+        } finally {
+          observation?.[Symbol.dispose]?.();
+        }
+      }, signal);
+      if (!needsFallback) return entry;
     } catch (err) {
-      return null;
-    }
-    if (signal?.aborted || !Array.isArray(documents) || documents.length === 0) return null;
-
-    let events;
-    try {
-      const snapshot = await searchCall(sessionQuery, () => sessionQuery.readSession(record.header.id), signal);
       if (signal?.aborted) return null;
-      events = Array.isArray(snapshot?.events) ? snapshot.events : [];
-    } catch (err) {
-      if (signal?.aborted) return null;
-      events = [];
+      needsFallback = true;
     }
-
-    /* Fall back to the indexed documents when the raw log cannot be replayed:
-       the channel is then unknown and the hit is shown as conversation text. */
-    if (events.length === 0) {
+    if (needsFallback) {
+      let documents;
+      try {
+        documents = await searchCall(sessionQuery, () => sessionQuery.filterEvents(record.header.id, filters), signal);
+      } catch {
+        return null;
+      }
+      if (signal?.aborted || !Array.isArray(documents)) return null;
       const hits = [];
       for (const document of documents) {
         if (typeof document.text !== 'string') continue;
-        const built = buildSnippet(document.text, query, options.maxChars);
-        if (built === null) continue;
+        const snippet = buildSnippet(document.text, matches, options.maxChars);
+        if (snippet === null) continue;
+        const { matchOffset, ...built } = snippet;
         if (hits.length >= options.perSession) break;
         hits.push({
           seq: document.seq,
@@ -453,76 +482,19 @@ async function runSearch(ctx, query, options, signal) {
           role: null,
           speaker: speakerOf(document.type, null),
           channel: 'conversation',
-          location: { matchOffset: matchOffset(document.text, query) },
+          location: { matchOffset },
           ...built,
         });
       }
       if (hits.length === 0) return null;
       return { record, hits, occurrences: sumOccurrences(hits) };
     }
-
-    const wanted = new Map();
-    for (const document of documents) wanted.set(document.seq, document.type);
-
-    const seen = new Set();
-    const hits = [];
-    const perChannel = { thinking: 0, conversation: 0 };
-
-    for (const event of events) {
-      if (hits.length >= options.maxEvents) break;
-      if (event === null || typeof event !== 'object') continue;
-      const type = wanted.get(event.seq);
-      if (type === undefined && !SEARCHABLE_EVENT_TYPES.includes(event.type)) continue;
-      if (!SEARCHABLE_EVENT_TYPES.includes(event.type)) continue;
-      const key = `${event.seq}:${event.type}`;
-      if (seen.has(key)) continue;
-
-      const blocks = extractBlocks(event);
-      if (blocks.length === 0) continue;
-
-      for (const block of blocks) {
-        if (block.channel === 'thinking' && perChannel.thinking >= options.perSession) continue;
-        if (block.channel === 'conversation' && perChannel.conversation >= options.perSession) continue;
-        const built = buildSnippet(block.text, query, options.maxChars);
-        if (built === null) continue;
-        seen.add(key);
-        perChannel[block.channel] += 1;
-        hits.push({
-          seq: event.seq,
-          type: event.type,
-          role: block.role,
-          speaker: speakerOf(event.type, event.data),
-          channel: block.channel,
-          location: hitLocation(event, block, query),
-          ...built,
-        });
-      }
-      if (perChannel.thinking >= options.perSession && perChannel.conversation >= options.perSession) break;
-    }
-
-    if (hits.length === 0) return null;
-    return { record, hits, occurrences: sumOccurrences(hits) };
+    return null;
   }, signal);
   signal?.throwIfAborted();
 
   const matched = scanned.filter((entry) => entry !== null);
-  matched.sort((left, right) => {
-    const leftArchived = archivedIds.has(String(left.record.header.id)) ? 1 : 0;
-    const rightArchived = archivedIds.has(String(right.record.header.id)) ? 1 : 0;
-    if (leftArchived !== rightArchived) return leftArchived - rightArchived;
-    const leftWorkspace = workspaceByPath.get(normalizePath(left.record.header.cwd)) ?? null;
-    const rightWorkspace = workspaceByPath.get(normalizePath(right.record.header.cwd)) ?? null;
-    const leftOrder =
-      leftWorkspace === null
-        ? Number.MAX_SAFE_INTEGER
-        : (workspaceOrder.get(leftWorkspace.id) ?? Number.MAX_SAFE_INTEGER);
-    const rightOrder =
-      rightWorkspace === null
-        ? Number.MAX_SAFE_INTEGER
-        : (workspaceOrder.get(rightWorkspace.id) ?? Number.MAX_SAFE_INTEGER);
-    if (leftOrder !== rightOrder) return leftOrder - rightOrder;
-    return (right.record.header.createdAt ?? 0) - (left.record.header.createdAt ?? 0);
-  });
+  matched.sort((left, right) => compareSessionRecords(lookup, left.record, right.record));
 
   const flat = [];
   const retainedIds = new Set();
@@ -541,10 +513,10 @@ async function runSearch(ctx, query, options, signal) {
         continue;
       }
       counts[channel] += 1;
-      retainedIds.add(header.id);
+      if (entry.title === undefined) retainedIds.add(header.id);
       flat.push({
         sessionId: header.id,
-        title: null,
+        title: entry.title || null,
         workspaceId: workspace === null ? null : workspace.id,
         workspaceTitle: workspace === null ? null : workspace.title,
         workspacePath: workspace === null ? (header.cwd ?? null) : workspace.path,
@@ -775,7 +747,9 @@ function formatSearchReport(payload) {
      shape as the panel: workspace card → conversation → excerpt. */
   const groups = new Map();
   for (const hit of hits) {
-    const workspace = String(hit.workspaceTitle ?? '未归属工作区');
+    const workspace = hit.workspaceId ? 'id:' + hit.workspaceId
+      : hit.workspacePath || hit.cwd ? 'path:' + normalizePath(hit.workspacePath || hit.cwd)
+        : 'title:' + String(hit.workspaceTitle ?? '');
     if (!groups.has(workspace)) groups.set(workspace, new Map());
     const bySession = groups.get(workspace);
     const sessionId = String(hit.sessionId);
@@ -790,8 +764,11 @@ function formatSearchReport(payload) {
   }
 
   let index = 0;
-  for (const [workspace, bySession] of groups) {
-    lines.push(`■ 工作区「${workspace}」`);
+  for (const bySession of groups.values()) {
+    const firstHit = bySession.values().next().value.hits[0];
+    const workspace = String(firstHit.workspaceTitle ?? '未归属工作区');
+    const path = firstHit.workspacePath || firstHit.cwd;
+    lines.push(`■ 工作区「${workspace}」${path ? '（' + path + '）' : ''}`);
     for (const session of bySession.values()) {
       const badge = session.archived ? '，已归档（界面里打不开）' : '';
       lines.push(`  · 对话「${session.title}」（${sumOccurrences(session.hits)} 处${badge}）`);
@@ -873,12 +850,12 @@ function findTextTool(ctx) {
     isConcurrencySafe() {
       return true;
     },
-    async execute(args) {
+    async execute(args, exec) {
       const query = String(args?.query ?? '').trim().slice(0, 200);
       if (query.length === 0) {
         return { text: '没有给出要查找的文字：请传入 query。' };
       }
-      const payload = await runSearch(ctx, query, reportOptions(args), undefined);
+      const payload = await runSearch(ctx, query, reportOptions(args), exec?.signal);
       return { text: formatSearchReport(payload) };
     },
   };
@@ -944,20 +921,21 @@ const MEDIA_TYPES = {
 
 const MEDIA_DEFAULTS = { total: 400, concurrency: 6, maxBytes: 600 * 1024 * 1024 };
 const ATTACHMENT_OBJECTS = ['attachments', 'v1', 'objects'];
+const MEDIA_FILE_STAT = Symbol('media-file-stat');
 
 /* A Windows absolute path ending in a media extension. Paths usually arrive
    markdown-escaped (`E:////dir////clip.mp4`), so separator runs collapse. The
    lookbehind rejects URL fragments such as `https:/host/a.png`, whose `s:` is
    not a drive letter. */
 const MEDIA_PATH_RE =
-  /(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s"'`<>|?*()[\]{}\u0000-\u001f，。；：、（）【】《》]*?\.(?:png|jpe?g|webp|gif|bmp|mp4|webm|mov|m4v|mkv|avi)/gi;
+  /(?<![A-Za-z0-9])(?:`([A-Za-z]:[\\/][^`\r\n\u0000-\u001f]+)`|"([A-Za-z]:[\\/][^"\r\n\u0000-\u001f]+)"|'([A-Za-z]:[\\/][^'\r\n\u0000-\u001f]+)'|\(([A-Za-z]:[\\/][^()\r\n\u0000-\u001f]+)\)|<([A-Za-z]:[\\/][^<>\r\n\u0000-\u001f]+)>|([A-Za-z]:[\\/][^\s"'`<>|?*()[\]{}\u0000-\u001f，。；：、（）【】《》]+))/gi;
 
 function isVideoType(mediaType) {
   return typeof mediaType === 'string' && mediaType.startsWith('video/');
 }
 
 function cleanMediaPath(raw) {
-  return raw.replace(/[\\/]{2,}/g, '/').replace(/[.,;:]+$/, '');
+  return win32.normalize(raw.replace(/[\\/]+/g, '/').replace(/[.,;:]+$/, '')).replace(/\\/g, '/');
 }
 
 function dshHome() {
@@ -995,7 +973,7 @@ function mediaFromPath(raw) {
   if (mediaType === undefined) return null;
   const segments = target.split('/');
   return {
-    id: 'file:' + target,
+    id: 'file:' + target.toLowerCase(),
     source: 'file',
     kind: isVideoType(mediaType) ? 'video' : 'image',
     name: segments[segments.length - 1] ?? target,
@@ -1020,7 +998,7 @@ async function readMediaSizes(groups, limit, signal) {
   await mapLimit(Array.from(paths), limit, async ([id, target]) => {
     try {
       const stat = await fs.promises.stat(target);
-      if (stat.isFile() && stat.size <= MEDIA_DEFAULTS.maxBytes) sizes.set(id, stat.size);
+      if (stat.isFile() && stat.size <= MEDIA_DEFAULTS.maxBytes) sizes.set(id, { bytes: stat.size, stamp: mediaFileStamp(stat) });
     } catch {
       /* A missing or inaccessible path does not make this session unreadable. */
     }
@@ -1033,7 +1011,10 @@ function availableMedia(items, sizes) {
   const result = [];
   for (const item of items.values()) {
     if (item.source !== 'file') result.push(item);
-    else if (sizes.has(item.id)) result.push({ ...item, bytes: sizes.get(item.id) });
+    else if (sizes.has(item.id)) {
+      const checked = sizes.get(item.id);
+      result.push({ ...item, bytes: checked.bytes, [MEDIA_FILE_STAT]: checked.stamp });
+    }
   }
   return result;
 }
@@ -1043,6 +1024,10 @@ function availableMedia(items, sizes) {
    reveal/delete routes resolve the id here instead. */
 const MEDIA_INDEX_LIMIT = 20000;
 const mediaIndex = new Map();
+
+function mediaFileStamp(stat) {
+  return [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs, stat.birthtimeMs].join(':');
+}
 
 function knownMedia(id) {
   const entry = mediaIndex.get(id);
@@ -1059,7 +1044,7 @@ function rememberMedia(item) {
   if (item.source === 'attachment') {
     entry = { source: 'attachment', hex: item.id.slice(4), kind: item.kind };
   } else if (item.source === 'file' && typeof item.path === 'string') {
-    entry = { source: 'file', path: item.path, kind: item.kind };
+    entry = { source: 'file', path: item.path, kind: item.kind, stamp: item[MEDIA_FILE_STAT] };
   } else return;
   // Browsing again renews a registration; an id alone never recreates one.
   mediaIndex.delete(item.id);
@@ -1081,6 +1066,37 @@ function revealInExplorer(target, select) {
   return child;
 }
 
+function explorerTarget(target) {
+  return pathToFileURL(target).href
+    .replace(/(?:%[89A-F][0-9A-F])+/gi, (escaped) => decodeURIComponent(escaped))
+    .replaceAll(',', '%2C')
+    .replaceAll('=', '%3D');
+}
+
+async function revealCheckedFile(target, select) {
+  const stat = await fs.promises.stat(target);
+  if (!stat.isFile()) throw Object.assign(new Error('not-found'), { code: 'ENOENT' });
+  const child = revealInExplorer(explorerTarget(select ? target : dirname(target)), select);
+  await new Promise((resolve, reject) => {
+    child.once('spawn', resolve);
+    child.once('error', reject);
+  });
+}
+
+async function moveMediaToRecovery(target) {
+  const trashRoot = join(dirname(target), '.dsh-find-trash');
+  await fs.promises.mkdir(trashRoot, { recursive: true });
+  const rootStat = await fs.promises.lstat(trashRoot);
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error('unsafe-recovery-directory');
+  const directory = join(trashRoot, randomUUID());
+  await fs.promises.mkdir(directory);
+  const destination = join(directory, basename(target));
+  const manifest = join(directory, 'restore.json');
+  await fs.promises.writeFile(manifest, JSON.stringify({ originalPath: target, movedAt: new Date().toISOString(), name: basename(target) }, null, 2) + '\n', { encoding: 'utf8', flag: 'wx' });
+  await fs.promises.rename(target, destination);
+  return destination;
+}
+
 function contentBlocksOf(event) {
   const data = event === null || typeof event !== 'object' ? null : event.data;
   if (data === null || typeof data !== 'object') return null;
@@ -1094,7 +1110,8 @@ function contentBlocksOf(event) {
 
 async function runMedia(ctx, options, signal) {
   const startedAt = Date.now();
-  const { sessionQuery, workspaceByPath, workspaceOrder, archivedIds } = sessionLookup(ctx);
+  const lookup = sessionLookup(ctx);
+  const { sessionQuery, workspaceByPath, archivedIds } = lookup;
 
   const records = await sessionQuery.listSessions(signal);
   const targets = records.filter((record) => {
@@ -1131,23 +1148,7 @@ async function runMedia(ctx, options, signal) {
     if (typeof title === 'string' && title.length > 0) entry.title = title;
   }
 
-  matched.sort((left, right) => {
-    const leftArchived = archivedIds.has(String(left.record.header.id)) ? 1 : 0;
-    const rightArchived = archivedIds.has(String(right.record.header.id)) ? 1 : 0;
-    if (leftArchived !== rightArchived) return leftArchived - rightArchived;
-    const leftWorkspace = workspaceByPath.get(normalizePath(left.record.header.cwd)) ?? null;
-    const rightWorkspace = workspaceByPath.get(normalizePath(right.record.header.cwd)) ?? null;
-    const leftOrder =
-      leftWorkspace === null
-        ? Number.MAX_SAFE_INTEGER
-        : (workspaceOrder.get(leftWorkspace.id) ?? Number.MAX_SAFE_INTEGER);
-    const rightOrder =
-      rightWorkspace === null
-        ? Number.MAX_SAFE_INTEGER
-        : (workspaceOrder.get(rightWorkspace.id) ?? Number.MAX_SAFE_INTEGER);
-    if (leftOrder !== rightOrder) return leftOrder - rightOrder;
-    return (right.record.header.createdAt ?? 0) - (left.record.header.createdAt ?? 0);
-  });
+  matched.sort((left, right) => compareSessionRecords(lookup, left.record, right.record));
 
   const items = [];
   for (const entry of matched) {
@@ -1189,6 +1190,16 @@ async function runMedia(ctx, options, signal) {
 }
 
 /* --- per-session media ---------------------------------------------------- */
+
+function compareSessionRecords({ archivedIds, workspaceByPath, workspaceOrder }, left, right) {
+  const archived = Number(archivedIds.has(String(left.header.id))) - Number(archivedIds.has(String(right.header.id)));
+  if (archived !== 0) return archived;
+  const leftWorkspace = workspaceByPath.get(normalizePath(left.header.cwd));
+  const rightWorkspace = workspaceByPath.get(normalizePath(right.header.cwd));
+  const order = (workspaceOrder.get(leftWorkspace?.id) ?? Number.MAX_SAFE_INTEGER)
+    - (workspaceOrder.get(rightWorkspace?.id) ?? Number.MAX_SAFE_INTEGER);
+  return order || (right.header.createdAt ?? 0) - (left.header.createdAt ?? 0);
+}
 
 /** Shared lookups every media entry point needs. */
 function sessionLookup(ctx) {
@@ -1245,7 +1256,7 @@ function collectMediaFromEvents(events) {
         add(mediaFromAttachment(block), speaker, event);
       } else if (block.type === 'text' && typeof block.text === 'string') {
         /* Tool results, like user and assistant messages, may contain paths. */
-        for (const raw of block.text.match(MEDIA_PATH_RE) ?? []) add(mediaFromPath(raw), speaker, event);
+        for (const match of block.text.matchAll(MEDIA_PATH_RE)) add(mediaFromPath(match.slice(1).find((raw) => raw !== undefined)), speaker, event);
       }
     }
   }
@@ -1269,9 +1280,8 @@ async function readTitles(sessionQuery, sessionIds, signal) {
 
 /**
  * The lazy media page opens with a plain outline — workspaces, then their
- * conversations — and only some conversations are ever read. Building the
- * outline must not touch a single session log, or opening the tab would be as
- * slow as the full scan.
+ * conversations. Title snapshots may read logs; media and file extraction is
+ * deferred until the corresponding conversation is expanded.
  */
 async function buildMediaTree(ctx, signal) {
   const { sessionQuery, workspaces, workspaceByPath, workspaceOrder, archivedIds } = sessionLookup(ctx);
@@ -1493,10 +1503,7 @@ async function serveFilesReveal(res, id) {
   try {
     // Explorer parses commas and equals separately, even within one argv element.
     // Keep non-ASCII characters literal, as the native DSH path opener does.
-    const target = pathToFileURL(entry.select ? entry.path : dirname(entry.path)).href
-      .replace(/(?:%[89A-F][0-9A-F])+/gi, (escaped) => decodeURIComponent(escaped))
-      .replaceAll(',', '%2C')
-      .replaceAll('=', '%3D');
+    const target = explorerTarget(entry.select ? entry.path : dirname(entry.path));
     const child = revealInExplorer(target, entry.select);
     await new Promise((resolve, reject) => {
       child.once('spawn', resolve);
@@ -1641,6 +1648,7 @@ async function streamFile(res, req, target, mediaType) {
     'content-length': String(range === undefined ? size : range.end - range.start + 1),
     'cache-control': 'private, max-age=600',
     'accept-ranges': 'bytes',
+    'x-content-type-options': 'nosniff',
   };
   if (range !== undefined) headers['content-range'] = 'bytes ' + range.start + '-' + range.end + '/' + size;
   res.writeHead(range === undefined ? 200 : 206, headers);
@@ -1658,9 +1666,9 @@ function serveAttachment(res, req) {
     sendJson(res, 400, { error: 'bad-id' });
     return;
   }
-  knownMedia('att:' + hex);
-  const target = join(dshHome(), ...ATTACHMENT_OBJECTS, hex.slice(0, 2), hex);
-  return streamFile(res, req, target);
+  const entry = knownMedia('att:' + hex);
+  if (entry?.source !== 'attachment') return sendJson(res, 404, { error: 'unknown-media' });
+  return streamFile(res, req, thumbnailTarget(entry));
 }
 
 function serveMediaFile(res, req) {
@@ -1670,8 +1678,9 @@ function serveMediaFile(res, req) {
     sendJson(res, 415, { error: 'unsupported-media' });
     return;
   }
-  knownMedia('file:' + target);
-  return streamFile(res, req, target, mediaType);
+  const entry = knownMedia('file:' + cleanMediaPath(target).toLowerCase());
+  if (entry?.source !== 'file') return sendJson(res, 404, { error: 'unknown-media' });
+  return streamFile(res, req, entry.path, MEDIA_TYPES[extname(entry.path).toLowerCase()]);
 }
 
 /* -------------------------------------------------------------- thumbnails */
@@ -1972,36 +1981,25 @@ async function serveMediaThumbnail(res, req, params) {
   }
 }
 
-function serveMediaReveal(res, req) {
+async function serveMediaReveal(res, req) {
   const id = readParams(req).get('id') ?? '';
   const entry = knownMedia(id);
   if (entry === undefined) {
     sendJson(res, 404, { error: 'unknown-media' });
     return;
   }
+  if (process.platform !== 'win32') return sendJson(res, 501, { error: 'unavailable' });
   try {
-    if (entry.source === 'attachment') {
-      const folder = join(dshHome(), ...ATTACHMENT_OBJECTS, entry.hex.slice(0, 2));
-      if (!fs.existsSync(folder)) {
-        sendJson(res, 404, { error: 'not-found' });
-        return;
-      }
-      revealInExplorer(folder, false);
-    } else {
-      if (!fs.existsSync(entry.path)) {
-        sendJson(res, 404, { error: 'not-found' });
-        return;
-      }
-      revealInExplorer(entry.path.replace(/\//g, '\\'), true);
-    }
+    await revealCheckedFile(thumbnailTarget(entry), entry.source === 'file');
     sendJson(res, 200, { ok: true, id });
   } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return sendJson(res, 404, { error: 'not-found' });
     const message = err instanceof Error ? err.message : String(err);
     sendJson(res, 500, { error: 'reveal-failed', message });
   }
 }
 
-function serveMediaDelete(res, req) {
+async function serveMediaDelete(res, req) {
   if ((req.method ?? 'GET').toUpperCase() !== 'POST') {
     sendJson(res, 405, { error: 'method-not-allowed' });
     return;
@@ -2018,11 +2016,18 @@ function serveMediaDelete(res, req) {
     sendJson(res, 403, { error: 'attachment-protected' });
     return;
   }
+  if (process.platform !== 'win32') return sendJson(res, 501, { error: 'unavailable' });
   try {
-    fs.unlinkSync(entry.path);
+    const stat = await fs.promises.lstat(entry.path);
+    if (!stat.isFile()) return sendJson(res, 409, { error: 'media-changed' });
+    if (entry.stamp === undefined || mediaFileStamp(stat) !== entry.stamp) return sendJson(res, 409, { error: 'media-changed' });
+    const trashPath = await moveMediaToRecovery(entry.path);
+    mediaIndex.delete(id);
+    forgetThumbnail(id);
+    return sendJson(res, 200, { ok: true, id, trashPath });
   } catch (err) {
     const code = err !== null && typeof err === 'object' ? err.code : undefined;
-    if (code === 'ENOENT') {
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
       mediaIndex.delete(id);
       forgetThumbnail(id);
       sendJson(res, 404, { error: 'not-found' });
@@ -2032,9 +2037,6 @@ function serveMediaDelete(res, req) {
     sendJson(res, 500, { error: 'delete-failed', message });
     return;
   }
-  mediaIndex.delete(id);
-  forgetThumbnail(id);
-  sendJson(res, 200, { ok: true, id });
 }
 
 /* ------------------------------------------------------------------- route */
@@ -2049,8 +2051,22 @@ function readParams(req) {
 }
 
 async function handleRequest(ctx, req, res) {
+  let connection;
+  try { connection = typeof ctx.get === 'function' ? ctx.get('connection') : ctx.connection; } catch {}
+  if (typeof connection?.requestRejection !== 'function') return sendJson(res, 503, { error: 'authentication-unavailable' });
+  let rejection;
+  try { rejection = connection.requestRejection(req); } catch { return sendJson(res, 503, { error: 'authentication-unavailable' }); }
+  if (rejection !== undefined) return sendJson(res, rejection === 401 ? 401 : 403, { error: rejection === 401 ? 'unauthorized' : 'forbidden' });
   const params = readParams(req);
   const path = (req.url ?? '').split('?')[0];
+  const action = path.slice(ROUTE_PREFIX.length);
+  const allowed = action === '/settings' ? ['GET', 'POST']
+    : ['/media/reveal', '/media/delete', '/files/reveal'].includes(action) ? ['POST']
+      : ['/media/file', '/media/attachment'].includes(action) ? ['GET', 'HEAD'] : ['GET'];
+  if (!allowed.includes((req.method ?? 'GET').toUpperCase())) {
+    res.setHeader('allow', allowed.join(', '));
+    return sendJson(res, 405, { error: 'method-not-allowed' });
+  }
 
   if (path === `${ROUTE_PREFIX}/health`) {
     sendJson(res, 200, {
@@ -2069,6 +2085,7 @@ async function handleRequest(ctx, req, res) {
 
   if (path === `${ROUTE_PREFIX}/settings`) {
     if ((req.method ?? 'GET').toUpperCase() === 'POST') {
+      if (!/^application\/json(?:\s*;|\s*$)/i.test(req.headers?.['content-type'] ?? '')) return sendJson(res, 415, { error: 'unsupported-content-type' });
       readJsonBody(req, 8192)
         .then((body) => {
           const result = writeSettings(body);
@@ -2192,12 +2209,12 @@ async function handleRequest(ctx, req, res) {
   }
 
   if (path === `${ROUTE_PREFIX}/media/reveal`) {
-    serveMediaReveal(res, req);
+    await serveMediaReveal(res, req);
     return;
   }
 
   if (path === `${ROUTE_PREFIX}/media/delete`) {
-    serveMediaDelete(res, req);
+    await serveMediaDelete(res, req);
     return;
   }
 

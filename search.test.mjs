@@ -27,6 +27,7 @@ function deferred() {
 
 function mount(overrides = {}, archivedSessionIds = [], sharedSessionQuery) {
   const services = {
+    connection: { requestRejection: () => undefined },
     workspaceRegistry: { list: () => workspaces, archivedSessionIds },
     sessionQuery: sharedSessionQuery ?? {
       listSessions: async () => [session('only')],
@@ -82,12 +83,12 @@ for (const stage of ['listSessions', 'filterEvents', 'readSession', 'readTitleSn
       filterEvents: (...args) => {
         calls.push(['filterEvents', ...args]);
         if (stage !== 'filterEvents') return [candidate()];
-        if (calls.length === 9) started.resolve();
+        if (calls.filter(([name]) => name === 'filterEvents').length === 8) started.resolve();
         return gate.promise;
       },
       readSession: (...args) => {
         calls.push(['readSession', ...args]);
-        if (stage !== 'readSession') return { events: [user(1)] };
+        if (stage !== 'readSession') return { events: ['filterEvents', 'readTitleSnapshots'].includes(stage) ? [] : [user(1)] };
         if (calls.filter(([name]) => name === 'readSession').length === 8) started.resolve();
         return gate.promise;
       },
@@ -139,7 +140,7 @@ for (const stage of ['filterEvents', 'readSession']) {
           pending.push({ id, ...gate });
           await gate.promise;
         }
-        return name === 'filterEvents' ? [candidate()] : { events: [user(1)] };
+        return name === 'filterEvents' ? [candidate()] : { events: stage === 'filterEvents' ? [] : [user(1)] };
       } finally {
         active -= 1;
       }
@@ -212,7 +213,8 @@ test('simultaneous live searches share one combined filter and replay limit and 
     try {
       await setImmediate();
       if (id === 'broken') throw new Error('unreadable');
-      return stage === 'filterEvents' ? [candidate()] : { events: [user(1)] };
+      if (stage === 'filterEvents') return [candidate()];
+      return { events: Number(id) % 2 === 0 ? [] : [user(1)] };
     } finally {
       active -= 1;
       stages[stage] -= 1;
@@ -224,7 +226,10 @@ test('simultaneous live searches share one combined filter and replay limit and 
       if (id === 'sync') throw new Error('synchronous index failure');
       return call('filterEvents', id);
     },
-    readSession: (id) => call('readSession', id),
+    readSession: (id) => {
+      if (id === 'sync') throw new Error('Synchronous raw log failure');
+      return call('readSession', id);
+    },
   });
   const responses = await Promise.all(Array.from({ length: 4 }, () => start().response));
   assert.equal(peak, 8);
@@ -252,7 +257,7 @@ test('raw event traversal stops only when both per-session channels are full', a
   assert.equal(visitedTail, 0);
 });
 
-test('sorts and applies both global caps before batching titles for retained sessions', async () => {
+test('sorts and caps both channels while reusing log titles and batching only indexed fallback titles', async () => {
   const titleRequests = [];
   const records = [
     session('archived', 'E:/A', 100), session('orphan', 'E:/other', 100),
@@ -266,6 +271,8 @@ test('sorts and applies both global caps before batching titles for retained ses
     orphan: [user(1)],
     archived: [assistant(1, ['reasoning', query], ['text', query])],
   };
+  for (const id of ['a-new', 'orphan', 'archived']) events[id].push({ type: 'session/title', data: { title: 'Title for ' + id } });
+  events['b-new'].push({ type: 'session/title', data: { title: '' } });
   const start = mount({
     listSessions: async () => records,
     filterEvents: async (id) => id === 'miss' ? [] : [candidate()],
@@ -303,7 +310,7 @@ test('sorts and applies both global caps before batching titles for retained ses
   assert.equal(small.body.truncated, true);
   assert.deepEqual(small.body.counts, { thinking: 4, conversation: 4 });
   assert.deepEqual(small.body.truncatedChannels, { thinking: true, conversation: true });
-  assert.deepEqual(titleRequests, [['a-new', 'a-old', 'b-new', 'b-old']]);
+  assert.deepEqual(titleRequests, [['b-old']]);
 
   const oneChannel = await start({ total: 5, perSession: 2 }).response;
   assert.equal(oneChannel.status, 200);
@@ -311,7 +318,7 @@ test('sorts and applies both global caps before batching titles for retained ses
   assert.deepEqual(oneChannel.body.truncatedChannels, { thinking: false, conversation: true });
   assert.deepEqual(describeHits(oneChannel.body.hits).at(-1), ['archived', 1, 'thinking', 'Title for archived']);
   assert.equal(oneChannel.body.archivedHits, 1);
-  assert.deepEqual(titleRequests[1], ['a-new', 'a-old', 'b-new', 'b-old', 'orphan', 'archived']);
+  assert.deepEqual(titleRequests[1], ['b-old']);
 
   const full = await start({ total: 20, perSession: 2 }).response;
   assert.equal(full.status, 200);
@@ -322,16 +329,16 @@ test('sorts and applies both global caps before batching titles for retained ses
   assert.equal(full.body.truncated, false);
   assert.equal(full.body.archivedHits, 2);
   assert.deepEqual(full.body.counts, { thinking: 5, conversation: 6 });
-  assert.deepEqual(titleRequests[2], ['a-new', 'a-old', 'b-new', 'b-old', 'orphan', 'archived']);
+  assert.deepEqual(titleRequests[2], ['b-old']);
 });
 
 test('a title batch failure falls back to null, and an empty result skips the batch', async () => {
   let titleReads = 0;
   const readTitleSnapshots = async () => { titleReads += 1; throw new Error('Titles unavailable'); };
-  const hit = await mount({ readTitleSnapshots })().response;
+  const hit = await mount({ readSession: async () => ({ events: [] }), readTitleSnapshots })().response;
   assert.equal(hit.status, 200);
   assert.equal(hit.body.hits[0].title, null);
-  const miss = await mount({ filterEvents: async () => [], readTitleSnapshots })().response;
+  const miss = await mount({ readSession: async () => ({ events: [] }), filterEvents: async () => [], readTitleSnapshots })().response;
   assert.equal(miss.status, 200);
   assert.deepEqual(miss.body.hits, []);
   assert.equal(titleReads, 1);
@@ -434,7 +441,7 @@ for (const raw of [[], null]) {
   });
 }
 
-test('location match offsets use original UTF-16 text without changing existing Unicode snippet semantics', async () => {
+test('snippet and location offsets both use original UTF-16 text across Unicode expansion', async () => {
   const text = '\u0130\u{1f600} needle';
   for (const fallback of [false, true]) {
     const { body } = await mount({
@@ -442,10 +449,222 @@ test('location match offsets use original UTF-16 text without changing existing 
       readSession: async () => ({ events: fallback ? [] : [user(1, text)] }),
     })().response;
     assert.equal(body.hits[0].location.matchOffset, 4);
-    assert.equal(body.hits[0].offset, 5); // Existing lowercase-expanded snippet indexing is intentionally unchanged.
+    assert.equal(body.hits[0].offset, 4);
     assert.equal(body.hits[0].snippet, text);
     assert.equal(body.hits[0].occurrences, 1);
   }
+});
+
+test('reasoning-only matches search raw logs without a semantic index prefilter or title reread', async () => {
+  const latestTitle = 'Latest local title';
+  const { status, body } = await mount({
+    filterEvents: () => assert.fail('A semantic index would omit the reasoning-only match'),
+    readTitleSnapshots: () => assert.fail('The raw log already contains its title'),
+    readSession: async () => ({ events: [
+      { type: 'session/title', data: { title: 'Previous title' } },
+      assistant(2, ['reasoning', 'a hidden NEEDLE here'], ['text', 'visible answer without the keyword']),
+      { type: 'session/title', data: { title: latestTitle } },
+    ] }),
+  })().response;
+  assert.equal(status, 200);
+  assert.equal(body.sessionsMatched, 1);
+  assert.equal(body.hits.length, 1);
+  assert.equal(body.hits[0].channel, 'thinking');
+  assert.equal(body.hits[0].title, latestTitle);
+  assert.equal(body.hits[0].location.matchOffset, 9);
+});
+
+for (const example of [
+  { text: 'prefix quick\n \tbrown tail QUICK  BROWN', q: 'quick brown', offset: 7, occurrences: 2 },
+  { text: 'prefix quick\n\nbrown tail', snippet: 'prefix quick\n\nbrown', q: 'quick   brown', offset: 7, occurrences: 1 },
+  { text: 'prefix A.*\n[x]\t(y)? end aZZ x y', q: 'a.* [x] (y)?', offset: 7, occurrences: 1 },
+  { text: '\u0130\u{1f600} NEEDLE needle', q: 'needle', offset: 4, occurrences: 2 },
+  { text: 'prefix \u0130\u{1f600}\nNEEDLE tail', q: 'i\u0307\u{1f600}  needle', offset: 7, occurrences: 1 },
+]) {
+  test('literal whitespace-flexible matches retain snippet and message offsets: ' + JSON.stringify(example.q), async () => {
+    for (const fallback of [false, true]) {
+      const { status, body } = await mount({
+        readSession: async () => ({ events: fallback ? [] : [user(1, example.text)] }),
+        filterEvents: async () => [candidate(1, example.text)],
+      })({ q: example.q }).response;
+      assert.equal(status, 200);
+      assert.equal(body.hits.length, 1);
+      const hit = body.hits[0];
+      assert.equal(hit.location.matchOffset, example.offset);
+      assert.equal(hit.offset, example.offset);
+      assert.equal(hit.snippet, example.snippet ?? example.text);
+      assert.equal(hit.occurrences, example.occurrences);
+    }
+  });
+}
+
+test('very long whitespace within a match produces a bounded snippet and retains the original message offset', async () => {
+  const prefix = 'prefix \u0130\u{1f600} ';
+  const text = prefix + 'alpha' + ' '.repeat(10000) + 'beta suffix alpha beta';
+  for (const fallback of [false, true]) {
+    const { status, body } = await mount({
+      readSession: async () => ({ events: fallback ? [] : [user(1, text)] }),
+      filterEvents: async () => [candidate(1, text)],
+    })({ q: 'alpha beta', maxChars: 120 }).response;
+    assert.equal(status, 200);
+    assert.equal(body.hits.length, 1);
+    const hit = body.hits[0];
+    assert.equal(hit.snippet, 'alpha beta');
+    assert.equal(hit.offset, 0);
+    assert.equal(hit.location.matchOffset, prefix.length);
+    assert.equal(hit.clippedStart, true);
+    assert.equal(hit.clippedEnd, true);
+    assert.equal(hit.occurrences, 2);
+    assert.deepEqual(body.counts, { thinking: 0, conversation: 1 });
+    assert.ok(JSON.stringify(body).length < 2000, 'Whitespace must not inflate the response beyond the snippet budget');
+  }
+});
+
+test('find_text reports same-named workspaces as distinct groups with their paths', async () => {
+  for (const registeredWorkspaces of [
+    [{ id: 'left', path: 'E:/left', title: 'Same name' }, { id: 'right', path: 'E:/right', title: 'Same name' }],
+    [],
+  ]) {
+    let registered;
+    const services = {
+      connection: { requestRejection: () => undefined },
+      workspaceRegistry: { list: () => registeredWorkspaces, archivedSessionIds: [] },
+      tools: { register: (tool) => { registered = tool; } },
+      sessionQuery: {
+        listSessions: async () => [session('left-chat', 'E:/left'), session('right-chat', 'E:/right')],
+        readSession: async (id) => ({ events: [user(1), { type: 'session/title', data: { title: id } }] }),
+        filterEvents: () => assert.fail('The report should use raw session matches'),
+        readTitleSnapshots: () => assert.fail('The report should reuse logged session titles'),
+      },
+    };
+    apply({ get: (key) => services[key], webServer: { register() {} } });
+    const result = await registered.execute({ query }, { signal: new AbortController().signal });
+    const headings = result.text.split('\n').filter((line) => line.startsWith('■ 工作区'));
+    assert.equal(headings.length, 2);
+    const name = registeredWorkspaces.length ? 'Same name' : '未归属工作区';
+    assert.deepEqual(headings, [`■ 工作区「${name}」（E:/left）`, `■ 工作区「${name}」（E:/right）`]);
+    const groups = result.text.split('■ 工作区').slice(1);
+    assert.ok(groups[0].includes('left-chat'));
+    assert.ok(!groups[0].includes('right-chat'));
+    assert.ok(groups[1].includes('right-chat'));
+    assert.ok(!groups[1].includes('left-chat'));
+  }
+});
+
+test('prepared observations use cancellable projection-free reads and release each lease after extracting results', async () => {
+  const reads = [];
+  const disposed = [];
+  const { status, body } = await mount({
+    listSessions: async () => [session('first'), session('second')],
+    readSession: () => assert.fail('Prepared observations replace the legacy replay read'),
+    filterEvents: () => assert.fail('Successful raw observations need no indexed fallback'),
+    readTitleSnapshots: () => assert.fail('Observation log titles need no second read'),
+    observeSession: async (id, options) => {
+      reads.push({ id, options });
+      return {
+        header: { id },
+        events: [user(1), { type: 'session/title', data: { title: 'Title ' + id } }],
+        [Symbol.dispose]() { disposed.push(id); },
+      };
+    },
+  })().response;
+  assert.equal(status, 200);
+  assert.deepEqual(body.hits.map(({ sessionId, title }) => [sessionId, title]), [
+    ['first', 'Title first'], ['second', 'Title second'],
+  ]);
+  assert.deepEqual(disposed.sort(), ['first', 'second']);
+  assert.equal(reads.length, 2);
+  for (const { options } of reads) {
+    assert.equal(options.projectionMode, 'none');
+    assert.ok(options.signal instanceof AbortSignal);
+    assert.equal(options.signal.aborted, false);
+  }
+});
+
+test('an observation lease is released before an extraction failure falls back to indexed documents', async () => {
+  let disposed = 0;
+  const { status, body } = await mount({
+    observeSession: async () => ({
+      get events() { throw new Error('Observation contents unavailable'); },
+      [Symbol.dispose]() { disposed += 1; },
+    }),
+    filterEvents: async () => {
+      assert.equal(disposed, 1);
+      return [candidate()];
+    },
+  })().response;
+  assert.equal(status, 200);
+  assert.equal(body.hits.length, 1);
+  assert.equal(disposed, 1);
+});
+
+test('disconnecting a prepared observation read releases late leases without scheduling more work', async () => {
+  const gates = [];
+  let disposed = 0;
+  let receivedSignal;
+  const request = mount({
+    listSessions: async () => Array.from({ length: 12 }, (_, id) => session(String(id))),
+    observeSession: async (id, options) => {
+      receivedSignal = options.signal;
+      const gate = deferred();
+      gates.push(gate);
+      await gate.promise;
+      return { events: [user(1)], [Symbol.dispose]() { disposed += 1; } };
+    },
+    filterEvents: () => assert.fail('Cancellation must not fall back to another source'),
+    readTitleSnapshots: () => assert.fail('Cancelled searches must not reread titles'),
+  })();
+  await setImmediate();
+  assert.equal(gates.length, 8);
+  request.disconnect();
+  assert.equal(receivedSignal.aborted, true);
+  for (const gate of gates) gate.resolve();
+  await setImmediate();
+  assert.equal(disposed, 8);
+  assert.equal(gates.length, 8);
+  assert.deepEqual(request.writes, []);
+  assert.equal(request.closeListeners(), 0);
+});
+
+test('find_text forwards tool cancellation and stops scheduling raw session reads', async () => {
+  const gates = [];
+  let registered;
+  let receivedSignal;
+  let disposed = 0;
+  const services = {
+    connection: { requestRejection: () => undefined },
+    workspaceRegistry: { list: () => workspaces, archivedSessionIds: [] },
+    tools: { register: (tool) => { registered = tool; } },
+    sessionQuery: {
+      listSessions: async (signal) => {
+        receivedSignal = signal;
+        return Array.from({ length: 12 }, (_, id) => session(String(id)));
+      },
+      observeSession: async (id, options) => {
+        assert.equal(options.signal, receivedSignal);
+        const gate = deferred();
+        gates.push(gate);
+        await gate.promise;
+        return { events: [user(1)], [Symbol.dispose]() { disposed += 1; } };
+      },
+      filterEvents: () => assert.fail('A cancelled tool must not read the index'),
+      readTitleSnapshots: () => assert.fail('A cancelled tool must not read titles'),
+    },
+  };
+  apply({ get: (key) => services[key], webServer: { register() {} } });
+  assert.equal(registered.name, 'find_text');
+  const controller = new AbortController();
+  const execution = registered.execute({ query }, { signal: controller.signal });
+  const rejected = assert.rejects(execution, { name: 'AbortError' });
+  await setImmediate();
+  assert.equal(gates.length, 8);
+  assert.equal(receivedSignal, controller.signal);
+  controller.abort();
+  await rejected;
+  for (const gate of gates) gate.resolve();
+  await setImmediate();
+  assert.equal(gates.length, 8);
+  assert.equal(disposed, 8);
 });
 
 test('an ordinary search failure still sends the existing HTTP error', async () => {
